@@ -1,18 +1,28 @@
 ###################### Solution functions #############################
 
 """
-Computes the model's deterministic steady state using the initialization, `x`, and the 
-algorithm specified by `method` (defaults to :newton).
+Computes the model's deterministic steady state using the initialization, `x`, and the
+algorithm specified by `method`.  Without bounds NLsolve is used (`method` defaults to
+:newton); with the lower and upper bounds `lb` and `ub` NLboxsolve is used (`method`
+defaults to :dogleg).  A single `tol` is used for both the step and function tolerances, or
+these can be given separately as `xtol` and `ftol` in the box-constrained case.
 
 Signatures
 ==========
 ```
 ss_obj = compute_steady_state(model,x,tol,maxiters,method)
 ss_obj = compute_steady_state(model,x,tol,maxiters)
+ss_obj = compute_steady_state(model,x,lb,ub,tol,maxiters,method)
+ss_obj = compute_steady_state(model,x,lb,ub,tol,maxiters)
+ss_obj = compute_steady_state(model,x,lb,ub,xtol,ftol,maxiters,method)
+ss_obj = compute_steady_state(model,x,lb,ub,xtol,ftol,maxiters)
 ```
 """
 function compute_steady_state(model::REModel,x::Array{T,1},tol::T,maxiters::S,method::Symbol = :newton) where {T<:Real,S<:Integer}
-#function compute_steady_state(model::REModel,x::Array{T,1},xtol::T,ftol::T,maxiters::S,method::Symbol = :lm_ar) where {T<:Real,S<:Integer}
+
+    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
+        error("The model contains deriv{} terms (generalized Euler equations), so its steady state cannot be computed from its static equations.  Supply an initial guess to a projection scheme instead.")
+    end
 
     if length(x) > model.number_equations
         error("The initialization has too many elements.")
@@ -20,13 +30,45 @@ function compute_steady_state(model::REModel,x::Array{T,1},tol::T,maxiters::S,me
         error("The initialization has too few elements.")
     end
 
-    #equations = model.static_function
-    #nlsoln = nlsolve(equations, x, xtol = tol, iterations = maxiters, autodiff = AutoForwardDiff(), inplace = :false)
     equations = model.nlsolve_static_function
-    nlsoln = nlsolve(equations,x,ftol = tol,xtol = tol,iterations = maxiters,autodiff = AutoForwardDiff(),inplace = :true,method = method)
-    #nlsoln = nlboxsolve(equations,x,xtol = xtol,ftol = ftol,iterations = maxiters,method = method)
+
+    # The Jacobian is supplied using ForwardDiff, rather than through NLsolve's 'autodiff' keyword,
+    # whose accepted values differ across NLsolve versions (from v5 a Symbol is no longer accepted)
+
+    jacobian!(J,z) = ForwardDiff.jacobian!(J,equations,similar(z),z)
+
+    nlsoln = nlsolve(equations,jacobian!,x,ftol = tol,xtol = tol,iterations = maxiters,inplace = true,method = method)
 
     return nlsoln
+
+end
+
+function compute_steady_state(model::REModel,x::Array{T,1},lb::Array{T,1},ub::Array{T,1},xtol::T,ftol::T,maxiters::S,method::Symbol = :dogleg) where {T<:Real,S<:Integer}
+
+    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
+        error("The model contains deriv{} terms (generalized Euler equations), so its steady state cannot be computed from its static equations.  Supply an initial guess to a projection scheme instead.")
+    end
+
+    if length(x) > model.number_equations
+        error("The initialization has too many elements.")
+    elseif length(x) < model.number_equations
+        error("The initialization has too few elements.")
+    end
+
+    if length(lb) != length(x) || length(ub) != length(x)
+        error("The lower and upper bounds must have the same number of elements as the initialization.")
+    end
+
+    equations = model.nlsolve_static_function
+    nlsoln = nlboxsolve(equations,x,lb,ub,xtol = xtol,ftol = ftol,iterations = maxiters,method = method)
+
+    return nlsoln
+
+end
+
+function compute_steady_state(model::REModel,x::Array{T,1},lb::Array{T,1},ub::Array{T,1},tol::T,maxiters::S,method::Symbol = :dogleg) where {T<:Real,S<:Integer}
+
+    return compute_steady_state(model,x,lb,ub,tol,tol,maxiters,method)
 
 end
 
@@ -65,11 +107,83 @@ function compute_shock_processes(model::REModel,steady_state::Array{T,1}) where 
     x = [steady_state; steady_state; zeros(ns)]   
     for i in 1:ns 
         d = ForwardDiff.gradient(equations[i],x)
-        k[i,:]   .= -d[2*nv+1:end]
-        rho[i,:] .= -d[1:ns]
+        k[i,:]   .= -d[2*nv+1:end]/d[nv+i] # Normalised by the coefficient on state i's lead (check_shock_processes ensures it is the only lead)
+        rho[i,:] .= -d[1:ns]/d[nv+i]
     end
 
     return rho, k
+
+end
+
+"""
+Checks that the model's shocks have the structure the projection solvers assume: the first ns
+states are the shock states, the i'th equation is the law of motion for the i'th shock state,
+containing no other next-period variable and, at time t, only the shock states, and no other
+equation contains a shock.  Models in which a shock moves several states (an MA shock, say) or
+in which the shock processes depend on endogenous variables are rejected, because the projection
+solvers would take the wrong expectation for them.
+
+Internal function; not exposed to users.
+"""
+function check_shock_processes(model::REModel,steady_state::Array{T,1}) where {T<:Real}
+
+    nv = model.number_variables
+    ns = model.number_shocks
+
+    x = [steady_state; steady_state; zeros(ns)]
+
+    valid = true
+    for i = 1:nv
+        if !(i in model.eqns_with_derivs) # Equations with deriv{} terms cannot be evaluated here
+            d = ForwardDiff.gradient(model.each_eqn_function[i],x)
+            if i <= ns
+                if findall(d[nv+1:2*nv] .!= 0.0) != [i] || any(d[ns+1:nv] .!= 0.0) || all(d[2*nv+1:2*nv+ns] .== 0.0)
+                    valid = false
+                end
+            elseif any(d[2*nv+1:2*nv+ns] .!= 0.0)
+                valid = false
+            end
+        end
+    end
+
+    if !valid
+        error("The projection solvers require each shock to enter through the law of motion of its own shock state, z(+1) = f(shock states) + shocks, with no other state's next-period value moved by the shocks and no endogenous variables in the shock processes.  Use a perturbation scheme for this model.")
+    end
+
+    check_shock_loadings(model,steady_state)
+
+end
+
+"""
+Checks that the shocks enter the model linearly, with loadings that do not depend on the model's
+variables.  The projection solvers and the higher-order perturbation solvers hold each shock's
+loading fixed at its steady-state value, so with a state-dependent loading (stochastic
+volatility, as in exp(sd)*ϵ) they would silently solve a model in which volatility has no
+effect.  A first-order perturbation is unaffected.
+
+Internal function; not exposed to users.
+"""
+function check_shock_loadings(model::REModel,steady_state::Array{T,1}) where {T<:Real}
+
+    nv = model.number_variables
+    ns = model.number_shocks
+
+    x = [steady_state; steady_state; zeros(ns)]
+
+    if hasproperty(model,:eqns_with_derivs)
+        eqns_with_derivs = model.eqns_with_derivs
+    else # Linear and perturbation models have no deriv{} terms
+        eqns_with_derivs = Int64[]
+    end
+
+    for i in eachindex(model.each_eqn_function)
+        if !(i in eqns_with_derivs) # Equations with deriv{} terms cannot be evaluated here
+            H = ForwardDiff.hessian(model.each_eqn_function[i],x)
+            if any(H[2*nv+1:2*nv+ns,:] .!= 0.0)
+                error("A shock's loading depends on the model's variables (as with stochastic volatility, e.g. exp(sd)*ϵ), or a shock enters nonlinearly.  The projection and higher-order perturbation solvers hold each loading fixed at its steady-state value, so they would ignore this; only a first-order perturbation solution is available for this model.")
+            end
+        end
+    end
 
 end
 
@@ -190,9 +304,21 @@ function solve_first_order_stoch(model::Union{REModelLinear,REModelPert,REModelA
     hx = (z11/t11)*(s11/z11)
     gx = z21/z11
 
-    # Compute the first-order stochastic terms
+    # Compute the first-order stochastic terms.  The equations containing shocks determine the next-period
+    # values of the states they govern, D*x(+1) = ... - E*shocks, so those states load on the shocks through
+    # k = -D\E.  (Row i of these equations need not be the law of motion for state i, nor need the
+    # coefficient on the lead be one.)
 
-    @views k = -d[1:nx,2*nv+1:2*nv+ns]
+    shock_rows   = findall(i -> any(d[i,2*nv+1:2*nv+ns] .!= 0.0),1:nv) # The equations that contain shocks
+    D            = d[shock_rows,nv+1:nv+nx]
+    shock_states = findall(j -> any(D[:,j] .!= 0.0),1:nx)                # The states whose next-period values they determine
+
+    if length(shock_states) != length(shock_rows) || any(d[shock_rows,nv+nx+1:2*nv] .!= 0.0)
+        error("Each equation containing shocks must determine the next-period value of one state variable.")
+    end
+
+    k = zeros(T,nx,ns)
+    k[shock_states,:] .= -(D[:,shock_states]\d[shock_rows,2*nv+1:2*nv+ns])
     sigma = eye(T,ns)
 
     # Calculate the number of unstable eigenvalues
@@ -606,7 +732,7 @@ function solve_third_order_stoch(model::Union{REModelPert,REModelAny},scheme::Pe
 
     F .= A\F
 
-    z = dsylvester(B,C,F)
+    z = dsylvester(A\B,C,F) # Solves A*z + B*z*hx = F, written as z + (A\B)*z*hx = A\F
     hssx = z[1:nx,:]
     gssx = z[nx+1:nv,:]
 
@@ -617,10 +743,12 @@ function solve_third_order_stoch(model::Union{REModelPert,REModelAny},scheme::Pe
 
     Nss = [zeros(nv+nx,nx^2); gxx]
 
-    if sum(isequal.(skewness,0.0)) == 0
+    if any(skewness .!= 0.0)
 
-        skew = zeros(nx,nx^2)
-        skew[1:ns,1:ns^2] = skewness
+        # skewness holds the third moments of the innovations (ns x ns^2); the third moments of the
+        # state innovations, k*v, are k*skewness*kron(k,k)' (nx x nx^2)
+
+        skew = k*reshape(skewness,ns,ns^2)*kron(k,k)'
 
         F = -trm(third_derivs*kron(Ns,kron(Ns,Ns*skew))) .- 3*trm(second_derivs*kron(Nss,Ns*skew)) .- fyp*trm(gxxx*kron(eye(T,nx^2),skew))
         z = G\F
@@ -855,7 +983,7 @@ function solve_fourth_order_stoch(model::Union{REModelPert,REModelAny},scheme::P
 
     F .= A\F
 
-    z = dsylvester(B,C,F)
+    z = dsylvester(A\B,C,F) # Solves A*z + B*z*hx = F, written as z + (A\B)*z*hx = A\F
     hssx = z[1:nx,:]
     gssx = z[nx+1:nv,:]
 
@@ -880,22 +1008,62 @@ function solve_fourth_order_stoch(model::Union{REModelPert,REModelAny},scheme::P
 
     # Compute the fourth-order stochastic terms
 
-    Mxxs = zeros(2*nx+2*ny,nx^2)
-    Mxss = [zeros(nx,nx); gssx; hssx; gx*hssx + gxx*(kron(hss,hx)) + trm2(matrix_times_kron_prod(gxxx,eye(nx),k*sigma*k',hx))]
-    Msss = zeros(2*nx+2*ny,1)
+    #= The expected model residual is E[f(v(x,σ,u))], where u = σ*k*v(t+1) and 
+       v(x,σ,u) = [x; g(x,σ); h(x,σ)+u; g(h(x,σ)+u,σ)].  Expanding in u, its σσxx- and σσσσ-derivatives
+       at the steady state are
 
-    D = (- matrix_times_kron_prod(second_derivs,Mss[:,:],Mxx) .- matrix_times_kron_prod(second_derivs,Mxss,Mx) .- matrix_times_kron_prod(second_derivs,Mx,Mxss) .- matrix_times_kron_prod(third_derivs,[Mss[:,:],Mx,Mx]) .- trm3(matrix_times_kron_prod(fourth_derivs,[Ns,Ns*k*sigma*k',Mx,Mx])) .- trm3(matrix_times_kron_prod(third_derivs,[Ns,Ns*k*sigma*k',Mxx]))
-        .- fyp*(matrix_times_kron_prod(gxx,hss[:,:],hxx) .+ gssx*hxx + gxx*kron(hssx,hx) + gxx*kron(hx,hssx) .+ matrix_times_kron_prod(gxxx,[hss[:,:],hx,hx]) .+ trm3(matrix_times_kron_prod(gxxxx,[eye(nx),k*sigma*k',hx,hx]))))
-    
-    z = martin_van_loan(A,B,hx,D,1)
+         Φ_σσxx + tr(Φ_uuxx*ksk)   and   Φ_σσσσ + 6*tr(Φ_uuσσ*ksk) + E[Φ_uuuu(u,u,u,u)],
+
+       where Φ(x,σ,u) = f(v(x,σ,u)) and ksk = k*sigma*k', the variance of the state innovations.  The derivatives of Φ follow from Faà di Bruno's
+       formula and the derivatives of v below; odd σ-derivatives of h and g are zero, and the 
+       innovations are normally distributed. =#
+
+    ksk = k*sigma*k'
+    Ix  = eye(nx)
+
+    Vu   = Ns                                                                     # v_u
+    Vuu  = [zeros(nv+nx,nx^2); gxx]                                               # v_uu
+    Vxu  = [zeros(nv+nx,nx^2); gxx*kron(hx,Ix)]                                   # v_xu, columns (x,u)
+    Vuuu = [zeros(nv+nx,nx^3); gxxx]                                              # v_uuu
+    Vxuu = [zeros(nv+nx,nx^3); gxxx*kron(hx,Ix,Ix)]                               # v_xuu, columns (x,u,u)
+    Vxxu = [zeros(nv+nx,nx^3); gxxx*kron(hx,hx,Ix) + gxx*kron(hxx,Ix)]            # v_xxu, columns (x,x,u)
+    Vss  = [zeros(nx,1); gss; hss; gx*hss + gss]                                  # v_σσ
+    Vssx = [zeros(nx,nx); gssx; hssx; gxx*kron(hx,hss) + gx*hssx + gssx*hx]       # v_σσx
+    Vuss = [zeros(nv+nx,nx); gxx*kron(Ix,hss) + gssx]                             # v_uσσ
+
+    # Terms for hssxx and gssxx
+
+    D = (matrix_times_kron_prod(second_derivs,Vss,Mxx) .+ matrix_times_kron_prod(second_derivs,Vssx,Mx) .+ matrix_times_kron_prod(second_derivs,Mx,Vssx) .+ matrix_times_kron_prod(third_derivs,Vss,Mx,Mx)
+        .+ fyp*(gxxx*kron(hx,hx,hss) + gxx*kron(hxx,hss) + gxx*kron(hx,hssx) + gxx*kron(hssx,hx) + gssx*hxx))  # Φ_σσxx, excluding the terms in hssxx and gssxx
+
+    D .+= (contract_slots(fyp*(gxxxx*kron(hx,hx,Ix,Ix) + gxxx*kron(hxx,Ix,Ix)),nx,ksk,(1,2),(3,4))           # tr(Φ_uuxx*ksk)
+        .+ 2*contract_slots(matrix_times_kron_prod(second_derivs,Vxxu,Vu),nx,ksk,(1,2),(3,4))
+        .+ contract_slots(matrix_times_kron_prod(second_derivs,Vxuu,Mx),nx,ksk,(1,4),(2,3))
+        .+ contract_slots(matrix_times_kron_prod(second_derivs,Mx,Vxuu),nx,ksk,(1,2),(3,4))
+        .+ contract_slots(matrix_times_kron_prod(second_derivs,Mxx,Vuu),nx,ksk,(1,2),(3,4))
+        .+ 2*contract_slots(matrix_times_kron_prod(second_derivs,Vxu,Vxu),nx,ksk,(1,3),(2,4))
+        .+ contract_slots(matrix_times_kron_prod(third_derivs,Mxx,Vu,Vu),nx,ksk,(1,2),(3,4))
+        .+ contract_slots(matrix_times_kron_prod(third_derivs,Vuu,Mx,Mx),nx,ksk,(3,4),(1,2))
+        .+ 2*contract_slots(matrix_times_kron_prod(third_derivs,Vxu,Mx,Vu),nx,ksk,(1,3),(2,4))
+        .+ 2*contract_slots(matrix_times_kron_prod(third_derivs,Mx,Vxu,Vu),nx,ksk,(1,2),(3,4))
+        .+ contract_slots(matrix_times_kron_prod(fourth_derivs,[Mx,Mx,Vu,Vu]),nx,ksk,(1,2),(3,4)))
+
+    z = martin_van_loan(A,B,hx,-D,1)
     hxxss = z[1:nx,:]
     gxxss = z[nx+1:nv,:]
 
+    # Terms for hssss and gssss
+
+    F = (3*matrix_times_kron_prod(second_derivs,Vss,Vss)[:,1] .+ fyp*(3*gxx*kron(hss,hss) .+ 6*gssx*hss))  # Φ_σσσσ, excluding the terms in hssss and gssss
+
+    F .+= 6*((fyp*(gxxx*kron(Ix,Ix,hss) + gxxss) .+ 2*matrix_times_kron_prod(second_derivs,Vuss,Vu) .+ matrix_times_kron_prod(second_derivs,Vss,Vuu) .+ matrix_times_kron_prod(third_derivs,Vss,Vu,Vu))*vec(ksk))  # 6*tr(Φ_uuσσ*ksk)
+
+    F .+= ((fyp*gxxxx .+ 4*matrix_times_kron_prod(second_derivs,Vuuu,Vu) .+ 3*matrix_times_kron_prod(second_derivs,Vuu,Vuu) .+ 6*matrix_times_kron_prod(third_derivs,Vuu,Vu,Vu) 
+        .+ matrix_times_kron_prod(fourth_derivs,[Vu,Vu,Vu,Vu]))*normal_fourth_moments(ksk))  # E[Φ_uuuu(u,u,u,u)]
+
     G = [fxp+fyp*gx fy+fyp]
 
-    F = (- 3*matrix_times_kron_prod(second_derivs,Mss,Mss) .- fyp*(3*matrix_times_kron_prod(gxx,hss[:,:],hss[:,:]) .+ 3*trm(matrix_times_kron_prod(gxxx,[eye(nx),k*sigma*k',hss[:,:]])) .+ gssx*hss))
-
-    z = G\F
+    z = -G\F
     hssss = z[1:nx]
     gssss = z[nx+1:nv]
 
@@ -995,9 +1163,9 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
             projection_equations = model.closure_function_chebyshev(state,weights,order,domain)
             if typeof(scheme) <: ChebyshevSchemeOBCDet
-                nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,maxiters, iterations = scheme.maxiters,method = scheme.method)
+                nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -1114,7 +1282,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
                 if typeof(scheme) <: ChebyshevSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -1175,7 +1343,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
 
@@ -1185,7 +1353,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
     end
 
     (eps_nodes, eps_weights) = hermite(num_quad_nodes)
-    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,grid,order,RHO,k)
+    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,order,k[1:ns,1:ns],domain)
 
     variables = Array{Array{T,nx},1}(undef,nv)
     for i = 1:ny
@@ -1227,7 +1395,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
         for i in eachindex(variables_approximated)
             weights[i] .= cheb_weights(variables[variables_approximated[i]],grid,order,domain)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
               scaled_weights[i] .= scale_chebyshev_weights(weights[i],integrals,ns)
             else
                 scaled_weights[i] .= weights[i]
@@ -1248,7 +1416,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
             if typeof(scheme) <: ChebyshevSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -1308,7 +1476,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
 
@@ -1318,7 +1486,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
     end
 
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,grid,order,RHO,k)
+    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,order,k[1:ns,1:ns],domain)
 
     variables = Array{Array{T,nx},1}(undef,nv)
     for i = 1:ny
@@ -1357,7 +1525,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
         for i in eachindex(variables_approximated)
             weights[i] .= cheb_weights(variables[variables_approximated[i]],grid,order,domain)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
               scaled_weights[i] .= scale_chebyshev_weights(weights[i],integrals,ns)
             else
               scaled_weights[i] .= weights[i]
@@ -1383,7 +1551,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
                 if typeof(scheme) <: ChebyshevSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
     
                 for j = 1:nv
@@ -1518,7 +1686,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: ChebyshevSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -1655,7 +1823,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: ChebyshevSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -1741,7 +1909,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
     end
 
     (eps_nodes, eps_weights) = hermite(num_quad_nodes)
-    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,grid,order,RHO,k[1:ns,1:ns]*k[1:ns,1:ns]')
+    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,order,k[1:ns,1:ns],domain)
 
     variables = Array{Array{T,nx},1}(undef,nv)
     for i = 1:nv
@@ -1799,7 +1967,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
         for i in eachindex(variables_approximated)
             weights[i] .= cheb_weights(variables[variables_approximated[i]],grid,order,domain)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
               scaled_weights[i] .= scale_chebyshev_weights(weights[i],integrals,ns)
             else
                 scaled_weights[i] .= weights[i]
@@ -1820,7 +1988,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: ChebyshevSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -1887,7 +2055,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
 
@@ -1909,7 +2077,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
     end
 
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,grid,order,RHO,k[1:ns,1:ns]*k[1:ns,1:ns]')
+    integrals = compute_chebyshev_integrals(eps_nodes,eps_weights,order,k[1:ns,1:ns],domain)
 
     variables = Array{Array{T,nx},1}(undef,nv)
     for i = 1:nv
@@ -1966,7 +2134,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
         for i in eachindex(variables_approximated)
             weights[i] .= cheb_weights(variables[variables_approximated[i]],grid,order,domain)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_chebyshev_weights(weights[i],integrals,ns)
             else
                 scaled_weights[i] .= weights[i]
@@ -1992,7 +2160,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: ChebyshevSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -2084,7 +2252,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
             if typeof(scheme) <: SmolyakSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -2175,7 +2343,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
                 if typeof(scheme) <: SmolyakSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -2231,7 +2399,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -2242,7 +2410,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     grid,multi_ind = smolyak_grid(node_generator,nx,layer,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -2270,7 +2438,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
         for i in eachindex(variables_approximated)
             weights[i] .= smolyak_weights(variables[variables_approximated[i]],smol_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -2287,7 +2455,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
             if typeof(scheme) <: SmolyakSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -2342,7 +2510,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -2353,7 +2521,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     grid,multi_ind = smolyak_grid(node_generator,nx,layer,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -2379,7 +2547,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
         for i in eachindex(variables_approximated)
             weights[i] .= smolyak_weights(variables[variables_approximated[i]],smol_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -2398,7 +2566,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
                 if typeof(scheme) <: SmolyakSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -2442,7 +2610,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     ub = [Inf for _ in 1:nv]
     lb = [-Inf for _ in 1:nv]
-    if typeof(scheme) <: SmolyakSchemeOBCStoch
+    if typeof(scheme) <: SmolyakSchemeOBCDet
         ub[1:ny]    .= scheme.ub[nx+1:nv]
         ub[ny+1:nv] .= scheme.ub[1:nx]
         lb[1:ny]    .= scheme.lb[nx+1:nv]
@@ -2503,7 +2671,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: SmolyakSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
             for j = 1:nv
                 new_variables[j][i] = nlsoln.zero[j]
@@ -2609,7 +2777,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: SmolyakSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -2672,7 +2840,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -2695,7 +2863,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     grid,multi_ind = smolyak_grid(node_generator,nx,layer,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -2734,7 +2902,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
         for i in eachindex(variables_approximated)
             weights[i] .= smolyak_weights(variables[variables_approximated[i]],smol_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -2751,7 +2919,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: SmolyakSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -2813,7 +2981,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -2836,7 +3004,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     grid,multi_ind = smolyak_grid(node_generator,nx,layer,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -2875,7 +3043,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
         for i in eachindex(variables_approximated)
             weights[i] .= smolyak_weights(variables[variables_approximated[i]],smol_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -2894,7 +3062,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: SmolyakSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -2988,7 +3156,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
             if typeof(scheme) <: PiecewiseLinearSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -3080,7 +3248,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
                 if typeof(scheme) <: PiecewiseLinearSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -3138,8 +3306,13 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
+    end
+    for i = 1:ns
+        if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
+            error("Models with correlated shocks cannot yet be solved via piecewise linear methods.")
+        end
     end
 
     grid = Array{Array{T,1},1}(undef,nx)
@@ -3147,11 +3320,9 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
         grid[i] = piecewise_linear_nodes(node_number[i],domain[:,i])
     end
 
-    (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    integrals = ones(nx)
-    for i = 1:ns
-        integrals[i] = compute_piecewise_linear_integrals(eps_nodes,eps_weights,k[i,i])
-    end
+    expectation_matrices = compute_piecewise_linear_integrals(grid,k[1:ns,1:ns])
+    integrals = ones(nx) # Leaves the interpolation weights in piecewise_linear_evaluate unchanged
+    expected_variables = Array{Array{T,nx},1}(undef,nv)
 
     state = Array{T,1}(undef,nx)
 
@@ -3173,6 +3344,10 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
     len = Inf
     while len > scheme.xtol && iters <= scheme.maxiters
 
+        for j = 1:nv
+            expected_variables[j] = scale_piecewise_linear_values(variables[j],expectation_matrices,ns)
+        end
+
         for i = 1:N
             sub = ind2sub(i,Tuple(length.(grid)))
 
@@ -3183,11 +3358,11 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
                 init[j] = variables[j][i]
             end
 
-            projection_equations = model.closure_function_piecewise(variables,grid,state,integrals)
+            projection_equations = model.closure_function_piecewise(variables,expected_variables,grid,state,integrals)
             if typeof(scheme) <: PiecewiseLinearSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -3244,8 +3419,13 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
+    end
+    for i = 1:ns
+        if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
+            error("Models with correlated shocks cannot yet be solved via piecewise linear methods.")
+        end
     end
 
     grid = Array{Array{T,1},1}(undef,nx)
@@ -3253,11 +3433,9 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
         grid[i] = piecewise_linear_nodes(node_number[i],domain[:,i])
     end
 
-    (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    integrals = ones(nx)
-    for i = 1:ns
-        integrals[i] = compute_piecewise_linear_integrals(eps_nodes,eps_weights,k[i,i])
-    end
+    expectation_matrices = compute_piecewise_linear_integrals(grid,k[1:ns,1:ns])
+    integrals = ones(nx) # Leaves the interpolation weights in piecewise_linear_evaluate unchanged
+    expected_variables = Array{Array{T,nx},1}(undef,nv)
 
     N = prod(length.(grid))
 
@@ -3275,6 +3453,10 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
     len = Inf
     while len > scheme.xtol && iters <= scheme.maxiters
 
+        for j = 1:nv
+            expected_variables[j] = scale_piecewise_linear_values(variables[j],expectation_matrices,ns)
+        end
+
         @sync Threads.@threads for t = 1:threads
             for i = t:threads:N
                 sub = ind2sub(i,Tuple(length.(grid)))
@@ -3288,11 +3470,11 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
                     init[j] = variables[j][i]
                 end
 
-                projection_equations = model.closure_function_piecewise(variables,grid,state,integrals)
+                projection_equations = model.closure_function_piecewise(variables,expected_variables,grid,state,integrals)
                 if typeof(scheme) <: PiecewiseLinearSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
                 
                 for j = 1:nv
@@ -3402,7 +3584,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: PiecewiseLinearSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -3513,7 +3695,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: PiecewiseLinearSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
     
                 for j = 1:nv
@@ -3576,12 +3758,12 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
-            error("Models with correlated shocks cannot yet be solved via Smolyak methods.")
+            error("Models with correlated shocks cannot yet be solved via piecewise linear methods.")
         end
     end
 
@@ -3602,11 +3784,9 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         grid[i] = piecewise_linear_nodes(node_number[i],domain[:,i])
     end
 
-    (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    integrals = ones(nx)
-    for i = 1:ns
-        integrals[i] = compute_piecewise_linear_integrals(eps_nodes,eps_weights,k[i,i])
-    end
+    expectation_matrices = compute_piecewise_linear_integrals(grid,k[1:ns,1:ns])
+    integrals = ones(nx) # Leaves the interpolation weights in piecewise_linear_evaluate unchanged
+    expected_variables = Array{Array{T,nx},1}(undef,nv)
 
     state = Array{T,1}(undef,nx)
 
@@ -3644,6 +3824,10 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
     len = Inf
     while len > scheme.xtol && iters <= scheme.maxiters
 
+        for j = 1:nv
+            expected_variables[j] = scale_piecewise_linear_values(variables[j],expectation_matrices,ns)
+        end
+
         for i = 1:N
             sub = ind2sub(i,Tuple(length.(grid)))
 
@@ -3654,11 +3838,11 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 init[j] = variables[j][i]
             end
 
-            projection_equations = model.closure_function_piecewise(variables,grid,state,integrals)
+            projection_equations = model.closure_function_piecewise(variables,expected_variables,grid,state,integrals)
             if typeof(scheme) <: PiecewiseLinearSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
         
             for j = 1:nv
@@ -3720,12 +3904,12 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
-            error("Models with correlated shocks cannot yet be solved via Smolyak methods.")
+            error("Models with correlated shocks cannot yet be solved via piecewise linear methods.")
         end
     end
 
@@ -3746,11 +3930,9 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         grid[i] = piecewise_linear_nodes(node_number[i],domain[:,i])
     end
 
-    (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    integrals = ones(nx)
-    for i = 1:ns
-        integrals[i] = compute_piecewise_linear_integrals(eps_nodes,eps_weights,k[i,i])
-    end
+    expectation_matrices = compute_piecewise_linear_integrals(grid,k[1:ns,1:ns])
+    integrals = ones(nx) # Leaves the interpolation weights in piecewise_linear_evaluate unchanged
+    expected_variables = Array{Array{T,nx},1}(undef,nv)
 
     N = prod(length.(grid))
 
@@ -3787,6 +3969,10 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
     len = Inf
     while len > scheme.xtol && iters <= scheme.maxiters
 
+        for j = 1:nv
+            expected_variables[j] = scale_piecewise_linear_values(variables[j],expectation_matrices,ns)
+        end
+
         @sync Threads.@threads for t = 1:threads
             for i = t:threads:N
                 sub = ind2sub(i,Tuple(length.(grid)))
@@ -3800,11 +3986,11 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                     init[j] = variables[j][i]
                 end
 
-                projection_equations = model.closure_function_piecewise(variables,grid,state,integrals)
+                projection_equations = model.closure_function_piecewise(variables,expected_variables,grid,state,integrals)
                 if typeof(scheme) <: PiecewiseLinearSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
     
                 for j = 1:nv
@@ -3897,7 +4083,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
             if typeof(scheme) <: HyperbolicCrossSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -3989,7 +4175,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
                 if typeof(scheme) <: HyperbolicCrossSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -4046,7 +4232,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -4057,7 +4243,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     grid,multi_ind = hyperbolic_cross_grid(node_generator,nx,layer,n,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -4085,7 +4271,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
         for i in eachindex(variables_approximated)
             weights[i] .= hyperbolic_cross_weights(variables[variables_approximated[i]],hcross_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -4102,7 +4288,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
             if typeof(scheme) <: HyperbolicCrossSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -4158,7 +4344,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
     T = typeof(scheme.ftol)
 
     RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -4169,7 +4355,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     grid,multi_ind = hyperbolic_cross_grid(node_generator,nx,layer,n,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -4195,7 +4381,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
         for i in eachindex(variables_approximated)
             weights[i] .= hyperbolic_cross_weights(variables[variables_approximated[i]],hcross_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -4214,7 +4400,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
                 if typeof(scheme) <: HyperbolicCrossSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -4320,7 +4506,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: HyperbolicCrossSchemeOBCDet
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -4428,7 +4614,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: HyperbolicCrossSchemeOBCDet
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -4492,7 +4678,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -4515,7 +4701,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     grid,multi_ind = hyperbolic_cross_grid(node_generator,nx,layer,n,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -4554,7 +4740,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
         for i in eachindex(variables_approximated)
             weights[i] .= hyperbolic_cross_weights(variables[variables_approximated[i]],hcross_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -4571,7 +4757,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
             if typeof(scheme) <: HyperbolicCrossSchemeOBCStoch
                 nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
             else
-                nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
             end
 
             for j = 1:nv
@@ -4634,7 +4820,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
         RHO, k = compute_shock_processes(model,initial_guess)
     end
 
-    if !isdiag(RHO .> sqrt(eps()))
+    if !isdiag(abs.(RHO) .> sqrt(eps()))
         error("This solver requires the shocks to be AR(1) processes.")
     end
     for i = 1:ns
@@ -4657,7 +4843,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     grid,multi_ind = hyperbolic_cross_grid(node_generator,nx,layer,n,domain)
     (eps_nodes,eps_weights) = hermite(num_quad_nodes)
-    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,nx,grid,RHO,k)
+    weight_scale_factor = hcross_weight_scale_factors(eps_nodes,eps_weights,multi_ind,domain,k[1:ns,1:ns])
 
     N = size(grid,1)
 
@@ -4696,7 +4882,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
         for i in eachindex(variables_approximated)
             weights[i] .= hyperbolic_cross_weights(variables[variables_approximated[i]],hcross_iim)
-            if i <= length(jumps_approximated) || variables_approximated[i] > ny # either approximating a jump variable or the derivative of a future state variable
+            if i <= length(jumps_approximated) # approximating a jump's expectation; derivatives are of current-period decision rules, so are not scaled
                 scaled_weights[i] .= scale_sparse_weights(weights[i],weight_scale_factor)
             else
                 scaled_weights[i] .= weights[i]
@@ -4715,7 +4901,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
                 if typeof(scheme) <: HyperbolicCrossSchemeOBCStoch
                     nlsoln = nlboxsolve(projection_equations,init,lb,ub,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,method = scheme.method)
                 else
-                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
+                    nlsoln = nlsolve(projection_equations,init,xtol = scheme.xtol,ftol = scheme.ftol,iterations = scheme.maxiters,inplace = :true,method = scheme.method)
                 end
 
                 for j = 1:nv
@@ -4754,7 +4940,15 @@ soln = solve_model(model,initial_soln,scheme)
 ```
 """
 function solve_model(model::Union{REModelLinear,REModelPert,REModelAny},scheme::PerturbationScheme)
- 
+
+    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
+        error("The model contains deriv{} terms (generalized Euler equations), which the perturbation solvers cannot handle.  Use a projection scheme.")
+    end
+
+    if scheme.order != "first" && model.number_shocks != 0 && hasproperty(model,:each_eqn_function)
+        check_shock_loadings(model,scheme.steady_state)
+    end
+
     if scheme.order == "first" && (typeof(model) <: Union{REModelLinear,REModelPert,REModelAny})
         soln = solve_first_order(model, scheme)
         return soln
@@ -4781,6 +4975,10 @@ function solve_model(model::Union{REModelProj,REModelAny},scheme::P) where {P<:P
         error("Deterministic model, but stochastic SolutionScheme.")
     end
 
+    if model.number_shocks != 0
+        check_shock_processes(model,scheme.initial_guess)
+    end
+
     soln = solve_nonlinear(model,scheme)
 
     return soln
@@ -4793,6 +4991,10 @@ function solve_model(model::Union{REModelProj,REModelAny},scheme::P,threads::S) 
         error("Stochastic model, but deterministic SolutionScheme.")
     elseif model.number_shocks == 0 && typeof(scheme) <: Union{ProjectionSchemeStoch,ProjectionSchemeOBCStoch}
         error("Deterministic model, but stochastic SolutionScheme.")
+    end
+
+    if model.number_shocks != 0
+        check_shock_processes(model,scheme.initial_guess)
     end
 
     if threads < 0
@@ -4815,6 +5017,10 @@ function solve_model(model::Union{REModelProj,REModelAny},soln::ModelSolution,sc
         error("Deterministic model, but stochastic SolutionScheme.")
     end
 
+    if model.number_shocks != 0
+        check_shock_processes(model,scheme.initial_guess)
+    end
+
     soln = solve_nonlinear(model,soln,scheme)
 
     return soln
@@ -4827,6 +5033,10 @@ function solve_model(model::Union{REModelProj,REModelAny},soln::ModelSolution,sc
         error("Stochastic model, but deterministic SolutionScheme.")
     elseif model.number_shocks == 0 && typeof(scheme) <: Union{ProjectionSchemeStoch,ProjectionSchemeOBCStoch}
         error("Deterministic model, but stochastic SolutionScheme.")
+    end
+
+    if model.number_shocks != 0
+        check_shock_processes(model,scheme.initial_guess)
     end
 
     if threads < 0

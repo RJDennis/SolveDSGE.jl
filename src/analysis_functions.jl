@@ -792,14 +792,72 @@ end
 
 function expected_jumps(soln::R) where {R<:PerturbationSolutionStoch}
 
-    dec_rules = decision_rule(soln)
+    # E_t[y(t+1)] = E[g(h(x(t)) + k*v(t+1))].  The decision rule, g, is a polynomial in the state, so the
+    # expectation is computed exactly from the moments of the innovations rather than by evaluating g at
+    # the conditional mean of next period's state (which is exact only at first order).
+
     state_trans = state_transition(soln)
 
+    nx = length(soln.hbar)
     ns = size(soln.k,2)
+
+    omega = soln.k*soln.sigma*soln.k' # Variance of the state innovations
 
     function create_expected_jumps(state::AbstractArray{T,1}) where {T<:AbstractFloat}
 
-        y = dec_rules(state_trans(state,zeros(ns)))
+        if length(state) != nx
+            error("State vector has incorrect size.")
+        end
+
+        m = state_trans(state,zeros(ns)) - soln.hbar # Conditional mean of next period's state (deviation from hbar)
+
+        y = soln.gbar + soln.gx*m
+        if typeof(soln) <: FirstOrderSolutionStoch
+            return y
+        end
+
+        e2 = kron(m,m) + vec(omega) # E[kron(x',x')]
+        y += (1/2)*soln.gss + (1/2)*soln.gxx*e2
+        if typeof(soln) <: SecondOrderSolutionStoch
+            return y
+        end
+
+        # E[kron(x',x',x')] for symmetric innovations
+
+        e3_cross = zeros(nx^3)
+        for i = 1:nx
+            for j = 1:nx
+                for l = 1:nx
+                    e3_cross[1 + (i-1)*nx^2 + (j-1)*nx + (l-1)] = omega[i,l]*m[j]
+                end
+            end
+        end
+
+        e3 = kron(kron(m,m),m) + kron(m,vec(omega)) + kron(vec(omega),m) + e3_cross
+        y += (3/6)*soln.gssx*m
+        if typeof(soln) <: ThirdOrderSolutionStoch
+            if any(soln.skewness .!= 0.0)
+                e3 += kron(kron(soln.k,soln.k),soln.k)*vec(soln.skewness)
+            end
+            y += (1/6)*soln.gsss + (1/6)*soln.gxxx*e3
+            return y
+        end
+
+        # Fourth order (Gaussian innovations): E[kron(x',x',x',x')]
+
+        e4 = zeros(nx^4)
+        for a = 1:nx
+            for b = 1:nx
+                for c = 1:nx
+                    for d = 1:nx
+                        e4[1 + (a-1)*nx^3 + (b-1)*nx^2 + (c-1)*nx + (d-1)] = (m[a]*m[b]*m[c]*m[d] + m[a]*m[b]*omega[c,d] + m[a]*m[c]*omega[b,d] + m[a]*m[d]*omega[b,c] + m[b]*m[c]*omega[a,d]
+                                                                           + m[b]*m[d]*omega[a,c] + m[c]*m[d]*omega[a,b] + omega[a,b]*omega[c,d] + omega[a,c]*omega[b,d] + omega[a,d]*omega[b,c])
+                    end
+                end
+            end
+        end
+
+        y += (1/6)*soln.gxxx*e3 + (6/24)*soln.gssxx*e2 + (1/24)*soln.gxxxx*e4 + (1/24)*soln.gssss
 
         return y
 
@@ -836,20 +894,8 @@ function expected_jumps(soln::R) where {R<:ChebyshevSolutionStoch}
         end
     end
 
-    if typeof(soln.integrals) == Array{T,ns}
-        for i = 1:ny
-            for j = 1:ns
-                scaled_weights[i] = soln.integrals .* weights[i]
-            end
-        end
-    else
-        for i = 1:ny
-            for j = 1:ns
-                index = [1:ndims(weights[i]);]
-                index[1],index[j] = index[j],index[1]
-                scaled_weights[i] = permutedims(soln.integrals[j] .* permutedims(weights[i],index),index)
-            end
-        end
+    for i = 1:ny
+        scaled_weights[i] = scale_chebyshev_weights(weights[i],soln.integrals,ns)
     end
 
     function create_expected_jumps(state::AbstractArray{T,1}) where {T<:AbstractFloat}
@@ -883,7 +929,7 @@ function expected_jumps(soln::R) where {R<:SmolyakSolutionStoch}
 
     weights = Array{Array{T,1},1}(undef,ny)
     for i = 1:ny
-        weights[i] = smolyak_weights(soln.variables[nx+i],soln.grid,soln.multi_index,soln.domain) .* soln.scale_factor
+        weights[i] = scale_sparse_weights(smolyak_weights(soln.variables[nx+i],soln.grid,soln.multi_index,soln.domain),soln.scale_factor)
     end
 
     function create_expected_jumps(state::AbstractArray{T,1}) where {T<:AbstractFloat}
@@ -917,7 +963,7 @@ function expected_jumps(soln::R) where {R<:HyperbolicCrossSolutionStoch}
 
     weights = Array{Array{T,1},1}(undef,ny)
     for i = 1:ny
-        weights[i] = hyperbolic_cross_weights(soln.variables[nx+i],soln.grid,soln.multi_index,soln.domain) .* soln.scale_factor
+        weights[i] = scale_sparse_weights(hyperbolic_cross_weights(soln.variables[nx+i],soln.grid,soln.multi_index,soln.domain),soln.scale_factor)
     end
 
     function create_expected_jumps(state::AbstractArray{T,1}) where {T<:AbstractFloat}
@@ -940,14 +986,28 @@ end
 
 function expected_jumps(soln::R) where {R<:PiecewiseLinearSolutionStoch}
 
-    dec_rules = decision_rule(soln)
+    nx = length(soln.nodes)
+    nv = length(soln.variables)
+    ny = nv - nx
+    ns = size(soln.k,2)
+
     state_trans = state_transition(soln)
 
-    ns = size(soln.k,2)
+    expectation_matrices = compute_piecewise_linear_integrals(soln.nodes,soln.k[1:ns,1:ns])
+    expected_values = [scale_piecewise_linear_values(soln.variables[nx+i],expectation_matrices,ns) for i = 1:ny]
 
     function create_expected_jumps(state::AbstractArray{T,1}) where {T<:AbstractFloat}
 
-        y = dec_rules(state_trans(state,zeros(ns)))
+        if length(state) != nx
+            error("State vector has incorrect size.")
+        end
+
+        next_state = state_trans(state,zeros(ns))
+
+        y = zeros(ny)
+        for i = 1:ny
+            y[i] = piecewise_linear_evaluate(expected_values[i],soln.nodes,next_state)
+        end
 
         return y
 
@@ -985,7 +1045,7 @@ Computes the unconditional means of the state variables and the jump variables f
 Signature
 =========
 ```
-zbar = cumpute_mean(soln)
+zbar = compute_mean(soln)
 ```
 """
 function compute_mean(soln::R) where {R<:PerturbationSolution}
@@ -1000,8 +1060,8 @@ function compute_mean(soln::R) where {R<:PerturbationSolution}
         nx = length(soln.hbar)
         ny = length(soln.gbar)
 
-        mean_states = (I-soln.hx)\((1/2)*soln.hss + (1/2)*hxx*((I-kron(soln.hx,soln.hx))\vec(soln.k*soln.sigma*soln.k')))
-        mean_jumps  = soln.gx*mean_states + (1/2)*soln.gss + (1/2)*gxx*((I-kron(soln.hx,soln.hx))\vec(soln.k*soln.sigma*soln.k'))
+        mean_states = (I-soln.hx)\((1/2)*soln.hss + (1/2)*soln.hxx*((I-kron(soln.hx,soln.hx))\vec(soln.k*soln.sigma*soln.k')))
+        mean_jumps  = soln.gx*mean_states + (1/2)*soln.gss + (1/2)*soln.gxx*((I-kron(soln.hx,soln.hx))\vec(soln.k*soln.sigma*soln.k'))
 
     elseif typeof(soln) <: ThirdOrderSolutionStoch
 
@@ -1011,16 +1071,36 @@ function compute_mean(soln::R) where {R<:PerturbationSolution}
         term1 = (I-kron(kron(soln.hx,soln.hx),soln.hx))\(kron(kron(soln.k,soln.k),soln.k)*vec(soln.skewness))
         term2 = (I-kron(soln.hx,soln.hx))\(kron(soln.hx,(1/2)*soln.hxx)*term1)
 
-        mean_states += (I-soln.hx)\(soln.hxx*term2 + (1/6)*soln.hxxx*term1 + (1/2)*soln.hssx + (1/6)*soln.hsss)
-        mean_jumps  += soln.gx*((I-soln.hx)\(soln.hxx*term2 + (1/6)*soln.hxxx*term1 + (1/6)*soln.hsss)) + soln.gxx*term2 + (1/6)*soln.gxxx*term1 + (1/2)*soln.gssx + (1/6)*soln.gsss
+        mean_third   = (I-soln.hx)\(soln.hxx*term2 + (1/6)*soln.hxxx*term1 + (1/6)*soln.hsss) # The sigma-sigma-x terms multiply E[x_f] = 0
+        mean_states += mean_third
+        mean_jumps  += soln.gx*mean_third + soln.gxx*term2 + (1/6)*soln.gxxx*term1 + (1/6)*soln.gsss
 
     elseif typeof(soln) <: FourthOrderSolutionStoch
 
-        mean_states = (I-soln.hx)\((1/2)*soln.hss + (1/2)*soln.hxx*((I-kron(soln.hx,soln.hx))\vec(soln.k*soln.sigma*soln.k')))
-        mean_jumps  = soln.gx*mean_states + (1/2)*soln.gss + (1/2)*soln.gxx*((I-kron(soln.hx,soln.hx))\vec(soln.k*soln.sigma*soln.k'))
+        # Pruned system: x = x_f + x_s + x_t + x_fo, with Gaussian innovations, so all odd moments of x_f are
+        # zero and E[x_f] = E[x_t] = 0.  Moments are those of the stationary distribution.
 
-        mean_states += (I-soln.hx)\((1/2)*soln.hssx + (1/2)*soln.hssxx + (1/24)*soln.hssss)
-        mean_jumps  += soln.gx*((I-soln.hx)\((1/2)*soln.hssx + (1/2)*soln.hssxx + (1/24)*soln.hssss)) + (1/2)*soln.gssx + (1/2)*soln.gssxx + (1/24)*soln.gssss
+        nx  = length(soln.hbar)
+        hx  = soln.hx
+        A   = (1/2)*soln.hxx
+        c   = (1/2)*soln.hss
+        hx2 = kron(hx,hx)
+        hx3 = kron(hx2,hx)
+
+        omega = vec(soln.k*soln.sigma*soln.k')
+        V1    = (I-hx2)\omega                         # E[kron(x_f,x_f)]
+        M4    = normal_fourth_moments(reshape(V1,nx,nx)) # E[kron(x_f,x_f,x_f,x_f)]
+        ms    = (I-hx)\(A*V1 + c)                     # E[x_s]
+
+        E_ffs = (I-hx3)\(kron(hx2,A)*M4 + kron(hx2*V1,c) + kron(omega,ms)) # E[kron(x_f,x_f,x_s)]
+        E_sff = (I-hx3)\(kron(A,hx2)*M4 + kron(c,hx2*V1) + kron(ms,omega)) # E[kron(x_s,x_f,x_f)]
+        E_ft  = (I-hx2)\(kron(hx,2*A)*E_ffs + kron(hx,(1/6)*soln.hxxx)*M4 + kron(hx,(1/2)*soln.hssx)*V1) # E[kron(x_f,x_t)]
+        E_ss  = (I-hx2)\(kron(hx,A)*E_sff + kron(A,hx)*E_ffs + kron(A,A)*M4 + kron(ms,c) + kron(c,ms) - kron(c,c)) # E[kron(x_s,x_s)]
+
+        mfo = (I-hx)\(A*(2*E_ft + E_ss) + (1/2)*soln.hxxx*E_ffs + (1/24)*soln.hxxxx*M4 + (1/4)*soln.hssxx*V1 + (1/2)*soln.hssx*ms + (1/24)*soln.hssss) # E[x_fo]
+
+        mean_states = ms + mfo
+        mean_jumps  = soln.gx*(ms + mfo) + (1/2)*soln.gxx*(V1 + 2*E_ft + E_ss) + (1/2)*soln.gxxx*E_ffs + (1/2)*soln.gssx*ms + (1/24)*soln.gxxxx*M4 + (1/4)*soln.gssxx*V1 + (1/2)*soln.gss + (1/24)*soln.gssss
 
     else # All deterministic cases are handled here
 
@@ -1326,8 +1406,8 @@ function simulate(soln::R,initial_state::Array{T,1},sim_length::S; seed = 123456
         simulated_states_f[:,i]   = soln.hx*simulated_states_f[:,i-1] + soln.k*randn(ns)
         simulated_states_s[:,i]   = soln.hx*simulated_states_s[:,i-1] + hxx*kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + hss
         simulated_states_t[:,i]   = soln.hx*simulated_states_t[:,i-1] + hxx*2*kron(simulated_states_f[:,i-1],simulated_states_s[:,i-1]) + hxxx*kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + hssx*simulated_states_f[:,i-1]
-        simulated_states_fo[:,i]  = soln.hx*simulated_states_fo[:,i-1] + hxx*(2*kron(simulated_states_f[:,i-1],simulated_states_t[:,i-1]) + kron(simulated_states_s[:,i-1],simulated_states_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_s[:,i-1]) + hssx*simulated_states_f[:,i-1] + hxxxx*kron(kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + hssxx*kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + hssss
-        simulated_jumps[:,i-1]    = soln.gx*(simulated_states_f[:,i-1] + simulated_states_s[:,i-1] + simulated_states_t[:,i-1] + simulated_states_fo[:,i-1]) + gxx*(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + 2*kron(simulated_states_f[:,i-1],simulated_states_s[:,i-1]) + 2*kron(simulated_states_f[:,i-1],simulated_states_t[:,i-1]) + kron(simulated_states_s[:,i-1],simulated_states_s[:,i-1])) + gxxx*(kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + 3*kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_s[:,i-1])) + gssx*simulated_states_f[:,i-1] + gxxxx*kron(kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + gssxx*kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + gss + gssss
+        simulated_states_fo[:,i]  = soln.hx*simulated_states_fo[:,i-1] + hxx*(2*kron(simulated_states_f[:,i-1],simulated_states_t[:,i-1]) + kron(simulated_states_s[:,i-1],simulated_states_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_s[:,i-1]) + hssx*simulated_states_s[:,i-1] + hxxxx*kron(kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + hssxx*kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + hssss
+        simulated_jumps[:,i-1]    = soln.gx*(simulated_states_f[:,i-1] + simulated_states_s[:,i-1] + simulated_states_t[:,i-1] + simulated_states_fo[:,i-1]) + gxx*(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + 2*kron(simulated_states_f[:,i-1],simulated_states_s[:,i-1]) + 2*kron(simulated_states_f[:,i-1],simulated_states_t[:,i-1]) + kron(simulated_states_s[:,i-1],simulated_states_s[:,i-1])) + gxxx*(kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + 3*kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_s[:,i-1])) + gssx*(simulated_states_f[:,i-1] + simulated_states_s[:,i-1]) + gxxxx*kron(kron(kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]),simulated_states_f[:,i-1]),simulated_states_f[:,i-1]) + gssxx*kron(simulated_states_f[:,i-1],simulated_states_f[:,i-1]) + gss + gssss
     end
 
     simulated_states = simulated_states_f + simulated_states_s + simulated_states_t + simulated_states_fo
@@ -1464,8 +1544,8 @@ end
 """
 Performs repeated simulations (sim_reps) of a solved model, `soln`.  Each simulation begins
 from `initial_state` and extends for `sim_length` time periods.  The simulated data can be
-constrained to a box specified by `lb` and `ub`.  Pruning is applied to the perturbation
-solutions.
+constrained to a box specified by `lb` and `ub` (projection solutions only).  Pruning is applied
+to the perturbation solutions.
 
 Signatures
 ==========
@@ -1492,7 +1572,7 @@ function ensemble_simulate(soln::R,initial_state::Array{T,1},sim_reps::S,sim_len
 
 end
 
-function ensemble_simulate(soln::R,initial_state::Array{T,1},lb::Array{T,1},ub::Array{T,1},sim_reps::S,sim_length::S,seed=123456) where {R<:Union{PerturbationSolutionStoch,ProjectionSolutionStoch},T<:Real,S<:Integer}
+function ensemble_simulate(soln::R,initial_state::Array{T,1},lb::Array{T,1},ub::Array{T,1},sim_reps::S,sim_length::S,seed=123456) where {R<:ProjectionSolutionStoch,T<:Real,S<:Integer}
 
     Random.seed!(seed)
     sim_results = Array{Array{T,2},1}(undef,sim_reps)
@@ -1523,10 +1603,10 @@ Signatures
 ```
 forecasts = forecast(soln,initial_state,forecast_length)
 forecasts = forecast(solns,initial_state,forecast_length,percentiles)
-forecasts = forecast(soln,initial_state,forecast_reps,forecast_length,percentiles)
-forecasts = forecast(soln,initial_state,forecast_reps,forecast_length,percentiles,seed)
-forecasts = forecast(solns,initial_state,forecast_reps,forecast_length,percentiles)
-forecasts = forecast(solns,initial_state,forecast_reps,forecast_length,percentiles,seed)
+forecasts = forecast(soln,initial_state,forecast_length,forecast_reps,percentiles)
+forecasts = forecast(soln,initial_state,forecast_length,forecast_reps,percentiles,seed)
+forecasts = forecast(solns,initial_state,forecast_length,forecast_reps,percentiles)
+forecasts = forecast(solns,initial_state,forecast_length,forecast_reps,percentiles,seed)
 ```
 """
 function forecast(soln::R,state::Array{T,1},forecast_length::S) where {R <: Union{PerturbationSolutionDet,ProjectionSolutionDet}, T <: Real, S <: Integer}
@@ -1888,7 +1968,7 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
     hss = (1/2)*soln.hss
     gss = (1/2)*soln.gss
 
-    sample = simulate(soln,soln.hss,5*reps + 100)
+    sample = simulate(soln,soln.hbar,5*reps + 100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n + 1)
     impulses_jumps_pos  = zeros(ny,n)
@@ -2015,7 +2095,7 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
     hsss = (1/6)*soln.hsss
     gsss = (1/6)*soln.gsss
 
-    sample = simulate(soln,soln.hss,5*reps + 100)
+    sample = simulate(soln,soln.hbar,5*reps + 100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n + 1)
     impulses_jumps_pos  = zeros(ny,n)
@@ -2164,7 +2244,7 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
     hssss = (1/24)*soln.hssss
     gssss = (1/24)*soln.gssss
 
-    sample = simulate(soln,soln.hss,5*reps+100)
+    sample = simulate(soln,soln.hbar,5*reps+100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n+1)
     impulses_jumps_pos  = zeros(ny,n)
@@ -2198,14 +2278,14 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
             simulated_states_pos_f[:,i]  = soln.hx*simulated_states_pos_f[:,i-1] + soln.k*innovations[:,i]
             simulated_states_pos_s[:,i]  = soln.hx*simulated_states_pos_s[:,i-1] + hxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + hss
             simulated_states_pos_t[:,i]  = soln.hx*simulated_states_pos_t[:,i-1] + hxx*2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_s[:,i-1]) + hxxx*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + hssx*simulated_states_pos_f[:,i-1]
-            simulated_states_pos_fo[:,i]  = soln.hx*simulated_states_pos_fo[:,i-1] + hxx*(2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1]) + kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1]) + hssx*simulated_states_pos_f[:,i-1] + hxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + hssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + hssss
-            simulated_jumps_pos_fo[:,i-1] = soln.gx*(simulated_states_pos_f[:,i-1]+simulated_states_pos_s[:,i-1]+simulated_states_pos_t[:,i-1]+simulated_states_pos_fo[:,i-1]) + gxx*(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_s[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1])+kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + gxxx*(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1])+3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1])) + gssx*simulated_states_pos_f[:,i-1] + gxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + gssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + gss + gssss
+            simulated_states_pos_fo[:,i]  = soln.hx*simulated_states_pos_fo[:,i-1] + hxx*(2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1]) + kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1]) + hssx*simulated_states_pos_s[:,i-1] + hxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + hssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + hssss
+            simulated_jumps_pos_fo[:,i-1] = soln.gx*(simulated_states_pos_f[:,i-1]+simulated_states_pos_s[:,i-1]+simulated_states_pos_t[:,i-1]+simulated_states_pos_fo[:,i-1]) + gxx*(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_s[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1])+kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + gxxx*(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1])+3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1])) + gssx*(simulated_states_pos_f[:,i-1]+simulated_states_pos_s[:,i-1]) + gxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + gssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + gss + gssss
     
             simulated_states_base_f[:,i]  = soln.hx*simulated_states_base_f[:,i-1] + soln.k*innovations[:,i]
             simulated_states_base_s[:,i]  = soln.hx*simulated_states_base_s[:,i-1] + hxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + hss
             simulated_states_base_t[:,i]  = soln.hx*simulated_states_base_t[:,i-1] + hxx*2*kron(simulated_states_base_f[:,i-1],simulated_states_base_s[:,i-1]) + hxxx*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + hssx*simulated_states_base_f[:,i-1]
-            simulated_states_base_fo[:,i]  = soln.hx*simulated_states_base_fo[:,i-1] + hxx*(2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1]) + kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1]) + hssx*simulated_states_base_f[:,i-1] + hxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + hssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + hssss
-            simulated_jumps_base_fo[:,i-1] = soln.gx*(simulated_states_base_f[:,i-1]+simulated_states_base_s[:,i-1]+simulated_states_base_t[:,i-1]+simulated_states_base_fo[:,i-1]) + gxx*(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_s[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1])+kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + gxxx*(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1])+3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1])) + gssx*simulated_states_base_f[:,i-1] + gxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + gssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + gss + gssss
+            simulated_states_base_fo[:,i]  = soln.hx*simulated_states_base_fo[:,i-1] + hxx*(2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1]) + kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1]) + hssx*simulated_states_base_s[:,i-1] + hxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + hssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + hssss
+            simulated_jumps_base_fo[:,i-1] = soln.gx*(simulated_states_base_f[:,i-1]+simulated_states_base_s[:,i-1]+simulated_states_base_t[:,i-1]+simulated_states_base_fo[:,i-1]) + gxx*(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_s[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1])+kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + gxxx*(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1])+3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1])) + gssx*(simulated_states_base_f[:,i-1]+simulated_states_base_s[:,i-1]) + gxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + gssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + gss + gssss
         end
 
         impulses_states_pos .+= (simulated_states_pos_f + simulated_states_pos_s + simulated_states_pos_t + simulated_states_pos_fo - simulated_states_base_f - simulated_states_base_s - simulated_states_base_t - simulated_states_base_fo)
@@ -2279,14 +2359,14 @@ function impulses(soln::R,n::S,initial_state::Array{T,1},innovation_vector::Arra
             simulated_states_pos_f[:,i]  = soln.hx*simulated_states_pos_f[:,i-1] + soln.k*innovations[:,i]
             simulated_states_pos_s[:,i]  = soln.hx*simulated_states_pos_s[:,i-1] + hxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + hss
             simulated_states_pos_t[:,i]  = soln.hx*simulated_states_pos_t[:,i-1] + hxx*2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_s[:,i-1]) + hxxx*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + hssx*simulated_states_pos_f[:,i-1]
-            simulated_states_pos_fo[:,i]  = soln.hx*simulated_states_pos_fo[:,i-1] + hxx*(2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1]) + kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1]) + hssx*simulated_states_pos_f[:,i-1] + hxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + hssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + hssss
-            simulated_jumps_pos_fo[:,i-1] = soln.gx*(simulated_states_pos_f[:,i-1]+simulated_states_pos_s[:,i-1]+simulated_states_pos_t[:,i-1]+simulated_states_pos_fo[:,i-1]) + gxx*(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_s[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1])+kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + gxxx*(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1])+3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1])) + gssx*simulated_states_pos_f[:,i-1] + gxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + gssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + gss + gssss
+            simulated_states_pos_fo[:,i]  = soln.hx*simulated_states_pos_fo[:,i-1] + hxx*(2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1]) + kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1]) + hssx*simulated_states_pos_s[:,i-1] + hxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + hssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + hssss
+            simulated_jumps_pos_fo[:,i-1] = soln.gx*(simulated_states_pos_f[:,i-1]+simulated_states_pos_s[:,i-1]+simulated_states_pos_t[:,i-1]+simulated_states_pos_fo[:,i-1]) + gxx*(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_s[:,i-1])+2*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_t[:,i-1])+kron(simulated_states_pos_s[:,i-1],simulated_states_pos_s[:,i-1])) + gxxx*(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1])+3*kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_s[:,i-1])) + gssx*(simulated_states_pos_f[:,i-1]+simulated_states_pos_s[:,i-1]) + gxxxx*kron(kron(kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]),simulated_states_pos_f[:,i-1]) + gssxx*kron(simulated_states_pos_f[:,i-1],simulated_states_pos_f[:,i-1]) + gss + gssss
     
             simulated_states_base_f[:,i]  = soln.hx*simulated_states_base_f[:,i-1] + soln.k*innovations[:,i]
             simulated_states_base_s[:,i]  = soln.hx*simulated_states_base_s[:,i-1] + hxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + hss
             simulated_states_base_t[:,i]  = soln.hx*simulated_states_base_t[:,i-1] + hxx*2*kron(simulated_states_base_f[:,i-1],simulated_states_base_s[:,i-1]) + hxxx*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + hssx*simulated_states_base_f[:,i-1]
-            simulated_states_base_fo[:,i]  = soln.hx*simulated_states_base_fo[:,i-1] + hxx*(2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1]) + kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1]) + hssx*simulated_states_base_f[:,i-1] + hxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + hssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + hssss
-            simulated_jumps_base_fo[:,i-1] = soln.gx*(simulated_states_base_f[:,i-1]+simulated_states_base_s[:,i-1]+simulated_states_base_t[:,i-1]+simulated_states_base_fo[:,i-1]) + gxx*(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_s[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1])+kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + gxxx*(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1])+3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1])) + gssx*simulated_states_base_f[:,i-1] + gxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + gssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + gss + gssss
+            simulated_states_base_fo[:,i]  = soln.hx*simulated_states_base_fo[:,i-1] + hxx*(2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1]) + kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + hxxx*3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1]) + hssx*simulated_states_base_s[:,i-1] + hxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + hssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + hssss
+            simulated_jumps_base_fo[:,i-1] = soln.gx*(simulated_states_base_f[:,i-1]+simulated_states_base_s[:,i-1]+simulated_states_base_t[:,i-1]+simulated_states_base_fo[:,i-1]) + gxx*(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_s[:,i-1])+2*kron(simulated_states_base_f[:,i-1],simulated_states_base_t[:,i-1])+kron(simulated_states_base_s[:,i-1],simulated_states_base_s[:,i-1])) + gxxx*(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1])+3*kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_s[:,i-1])) + gssx*(simulated_states_base_f[:,i-1]+simulated_states_base_s[:,i-1]) + gxxxx*kron(kron(kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]),simulated_states_base_f[:,i-1]) + gssxx*kron(simulated_states_base_f[:,i-1],simulated_states_base_f[:,i-1]) + gss + gssss
         end
 
         impulses_states_pos .+= (simulated_states_pos_f + simulated_states_pos_s + simulated_states_pos_t + simulated_states_pos_fo - simulated_states_base_f - simulated_states_base_s - simulated_states_base_t - simulated_states_base_fo)
@@ -2333,12 +2413,9 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
         end
     end
 
-    estimated_steady_state = zeros(nx)
-    for i = 1:nx
-        estimated_steady_state[i] = soln.variables[i][i]
-    end
+    estimated_steady_state = vec((soln.domain[1,:] + soln.domain[2,:]))/2
 
-    sample = simulate(soln,estimated_steady_state,5*reps + 100)
+    sample = simulate(soln,estimated_steady_state,5*reps + 100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n + 1)
     impulses_jumps_pos = zeros(ny,n)
@@ -2477,12 +2554,9 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
         w[i] = smolyak_weights(soln.variables[i],smol_iim)
     end
 
-    estimated_steady_state = zeros(nx)
-    for i = 1:nx
-        estimated_steady_state[i] = soln.variables[i][i]
-    end
+    estimated_steady_state = vec((soln.domain[1,:] + soln.domain[2,:]))/2
 
-    sample = simulate(soln,estimated_steady_state,5*reps + 100)
+    sample = simulate(soln,estimated_steady_state,5*reps + 100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n + 1)
     impulses_jumps_pos = zeros(ny,n)
@@ -2547,7 +2621,7 @@ function impulses(soln::R,n::S,initial_state::Array{T,1},innovation_vector::Arra
     smol_iim = smolyak_inverse_interpolation_matrix(soln.grid,soln.multi_index,soln.domain)
     
     for i = 1:nv
-        w[i] = smolyak_weights(soln.variables[i],soln.grid,smol_iim)
+        w[i] = smolyak_weights(soln.variables[i],smol_iim)
     end
 
     impulses_states_pos = zeros(nx,n + 1)
@@ -2615,12 +2689,9 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
         w[i] = hyperbolic_cross_weights(soln.variables[i],hcross_iim)
     end
 
-    estimated_steady_state = zeros(nx)
-    for i = 1:nx
-        estimated_steady_state[i] = soln.variables[i][i]
-    end
+    estimated_steady_state = vec((soln.domain[1,:] + soln.domain[2,:]))/2
 
-    sample = simulate(soln,estimated_steady_state,5*reps + 100)
+    sample = simulate(soln,estimated_steady_state,5*reps + 100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n + 1)
     impulses_jumps_pos  = zeros(ny,n)
@@ -2748,7 +2819,7 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
 
     estimated_steady_state = vec((soln.domain[1,:] + soln.domain[2,:]))/2
 
-    sample = simulate(soln,estimated_steady_state,5*reps + 100)
+    sample = simulate(soln,estimated_steady_state,5*reps + 100,seed = rand(1:10_000_000))
 
     impulses_states_pos = zeros(nx,n + 1)
     impulses_jumps_pos = zeros(ny,n)
@@ -2851,6 +2922,20 @@ end
 ##################### Checking accuracy ####################
 
 """
+Throws an error if the model contains deriv{} terms (generalized Euler equations), whose values its
+dynamic equations cannot evaluate, so that the accuracy measures are not available for it.
+
+Internal function; not exposed to users.
+"""
+function check_no_derivs(model::REModel)
+
+    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
+        error("The model contains deriv{} terms (generalized Euler equations), which its dynamic equations cannot evaluate, so these accuracy measures are not available for it.")
+    end
+
+end
+
+"""
 Computes the predicted outcomes from two solutions at a set of random states and reports the largest
 absolute difference for each jump variable.
 
@@ -2938,6 +3023,8 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
 
     dynamics = state_space_eqm(soln)
 
+    check_no_derivs(model)
+
     euler_errors = zeros(length(model.eqns_approximated),npoints)
 
     Random.seed!(seed)
@@ -2965,6 +3052,8 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
 
     dynamics = state_space_eqm(soln)
 
+    check_no_derivs(model)
+
     euler_errors = zeros(length(model.eqns_approximated),npoints)
 
     Random.seed!(seed)
@@ -2991,6 +3080,8 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
     f = zeros(nx+ny)
 
     dynamics = state_space_eqm(soln)
+
+    check_no_derivs(model)
 
     euler_errors = zeros(length(model.eqns_approximated),npoints)
 
@@ -3025,6 +3116,8 @@ function euler_errors(model::Union{REModelProj,REModelAny},soln::R,npoints::S,se
 
     dynamics = state_space_eqm(soln)
 
+    check_no_derivs(model)
+
     euler_errors = zeros(length(model.eqns_approximated),npoints)
 
     Random.seed!(seed)
@@ -3051,6 +3144,8 @@ function euler_errors(model::Union{REModelProj,REModelAny},soln::R,npoints::S,se
     f = zeros(nx+ny)
 
     dynamics = state_space_eqm(soln)
+
+    check_no_derivs(model)
 
     euler_errors = zeros(length(model.eqns_approximated),npoints)
 
@@ -3086,6 +3181,8 @@ function den_haan_marcet(model::REModel,soln::R,steady_state::Array{T,1},seed::S
     nv = model.number_variables
     nx = model.number_states
     ns = model.number_shocks
+
+    check_no_derivs(model)
 
     num_approx_eqns = length(model.eqns_approximated)
 
@@ -3132,15 +3229,22 @@ Prior analysis solves a model multiple times, seting model parameters either by 
 Signatures
 ==========
 ```
-solutions = prior_analysis(prior,model,scheme,Ndraws,seed)
-solutions = prior_analysis(prior,model,scheme,Ndraws)
-solutions = prior_analysis(params,model,scheme)
-solutions = prior_analysis(prior,model,soln,scheme,Ndraws,seed)
-solutions = prior_analysis(prior,model,soln,scheme,Ndraws)
-solutions = prior_analysis(params,model,soln,scheme)
+solutions, param_draws = prior_analysis(prior,model,scheme,Ndraws,seed)
+solutions, param_draws = prior_analysis(prior,model,scheme,Ndraws)
+solutions, params      = prior_analysis(params,model,scheme)
+solutions, param_draws = prior_analysis(prior,model,soln,scheme,Ndraws,seed)
+solutions, param_draws = prior_analysis(prior,model,soln,scheme,Ndraws)
+solutions, params      = prior_analysis(params,model,soln,scheme)
 ```
+
+Each row of `param_draws` (or `params`) holds the parameter values used for the corresponding
+solution, ordered as in the model's unassigned_parameters.
 """
 function prior_analysis(prior::Prior,mod::REModelPartial,scheme::SolutionScheme,Ndraws::S,seed::S = 123456) where {S <: Integer}
+
+    if Ndraws < 1
+        error("Ndraws must be at least 1.")
+    end
 
     #if  typeof(scheme) <: PerturbationScheme
     #    solutions = Array{PerturbationSolution,1}(undef,Ndraws)
@@ -3175,13 +3279,23 @@ end
 
 function prior_analysis(prior::Prior,mod::REModelPartial,soln::R,scheme::SolutionScheme,Ndraws::S,seed::S = 123456) where {S <: Integer, R <: ModelSolution}
 
-    solutions = Array{R,1}(undef,Ndraws)
+    if Ndraws < 1
+        error("Ndraws must be at least 1.")
+    end
 
     param_draws = zeros(Ndraws,length(prior.dists))
     
     Random.seed!(seed)
 
-    for i in 1:Ndraws
+    param_draw        = [rand.(prior.dists)...]
+    new_mod           = assign_parameters(mod,param_draw)
+    first_soln        = solve_model(new_mod,soln,scheme)
+    param_draws[1,:] .= param_draw
+
+    solutions    = Array{typeof(first_soln),1}(undef,Ndraws)
+    solutions[1] = first_soln
+
+    for i in 2:Ndraws
 
         param_draw        = [rand.(prior.dists)...]
         new_mod           = assign_parameters(mod,param_draw)
@@ -3197,6 +3311,10 @@ end
 function prior_analysis(params::Array{T,2},mod::REModelPartial,scheme::SolutionScheme) where {T <: AbstractFloat}
 
     Ndraws = size(params,1)
+
+    if Ndraws < 1
+        error("params must have at least one row.")
+    end
 
     #if typeof(scheme) <: PerturbationScheme
     #    solutions = Array{PerturbationSolution,1}(undef,Ndraws)
@@ -3224,11 +3342,18 @@ end
 function prior_analysis(params::Array{T,2},mod::REModelPartial,soln::R,scheme::SolutionScheme) where {T <: AbstractFloat, R <: ModelSolution}
 
     Ndraws = size(params,1)
-    solutions = Array{R,1}(undef,Ndraws)
 
-    Random.seed!(seed)
+    if Ndraws < 1
+        error("params must have at least one row.")
+    end
 
-    for i in 1:Ndraws
+    new_mod    = assign_parameters(mod,params[1,:])
+    first_soln = solve_model(new_mod,soln,scheme)
+
+    solutions    = Array{typeof(first_soln),1}(undef,Ndraws)
+    solutions[1] = first_soln
+
+    for i in 2:Ndraws
 
         new_mod      = assign_parameters(mod,params[i,:])
         solutions[i] = solve_model(new_mod,soln,scheme)

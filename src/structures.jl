@@ -8,6 +8,9 @@ abstract type DSGEModel end
 abstract type REModel <: DSGEModel end
 abstract type REModelPartial <: DSGEModel end
 
+abstract type PolicyModel <: DSGEModel end
+abstract type PolicyModelPartial <: DSGEModel end
+
 """
 Parent type for the primative or key components of a DSGEModel.
 """
@@ -34,6 +37,28 @@ struct REModelPrimatives{Q<:AbstractString} <: DSGEModelPrimatives
 end
 
 """
+Struct containing the primatives for a policy model.
+"""
+struct PolicyModelPrimatives{Q<:AbstractString} <: DSGEModelPrimatives
+
+    # This structure contains the crucial model information extracted from a
+    # model file.
+
+    states::Array{Q,1}
+    jumps::Array{Q,1}
+    shocks::Array{Q,1}
+    variables::Array{Q,1}
+    instruments::Array{Q,1}
+    targets::Array{Q,1}
+    parameters::Array{Q,1}
+    parametervalues::Array{Q,1}
+    equations::Array{Q,1}
+    unassigned_parameters::Array{Q,1}
+    solvers::Q
+
+end
+
+"""
 Struct for a fully specified linear rational expectations model, a subtype of REModel.
     
 Contains the model information in a form that the solvers can work with.
@@ -45,7 +70,29 @@ struct REModelLinear{S<:Integer,Q<:AbstractString} <: REModel
     number_shocks::S
     number_variables::S
     number_equations::S
+    eqns_approximated::Array{S,1}
     variables::OrderedDict{Q,S}
+    nlsolve_static_function::Function
+    static_function::Function
+    dynamic_function::Function
+
+end
+
+"""
+Struct for a fully specified linear policy model, a subtype of REModel.
+    
+Contains the model information in a form that the solvers can work with.
+"""
+struct PolicyModelLinear{S<:Integer,Q<:AbstractString} <: PolicyModel
+
+    number_states::S
+    number_jumps::S
+    number_shocks::S
+    number_variables::S
+    number_equations::S
+    variables::OrderedDict{Q,S}
+    instruments::OrderedDict{Q,S}
+    targets::OrderedDict{Q,S}
     nlsolve_static_function::Function
     static_function::Function
     dynamic_function::Function
@@ -64,6 +111,7 @@ struct REModelPert{S<:Integer,Q<:AbstractString} <: REModel
     number_shocks::S
     number_variables::S
     number_equations::S
+    eqns_approximated::Array{S,1}
     variables::OrderedDict{Q,S}
     nlsolve_static_function::Function
     static_function::Function
@@ -143,7 +191,31 @@ struct REModelPartialLinear{S<:Integer,Q<:AbstractString} <: REModelPartial
     number_shocks::S
     number_variables::S
     number_equations::S
+    eqns_approximated::Array{S,1}
     variables::OrderedDict{Q,S}
+    nlsolve_static_function::Function
+    static_function::Function
+    dynamic_function::Function
+    unassigned_parameters::Array{Q,1}
+
+end
+
+"""
+Struct for a partially specified linear policy model, a subtype of REModel.
+
+The model is partially specified in that one or more parameters lack values.  These values must be
+assigned using the assign_parameters() function in order for the model to become fully specified.
+"""
+struct PolicyModelPartialLinear{S<:Integer,Q<:AbstractString} <: PolicyModelPartial
+
+    number_states::S
+    number_jumps::S
+    number_shocks::S
+    number_variables::S
+    number_equations::S
+    variables::OrderedDict{Q,S}
+    instruments::OrderedDict{Q,S}
+    targets::OrderedDict{Q,S}
     nlsolve_static_function::Function
     static_function::Function
     dynamic_function::Function
@@ -164,6 +236,7 @@ struct REModelPartialPert{S<:Integer,Q<:AbstractString} <: REModelPartial
     number_shocks::S
     number_variables::S
     number_equations::S
+    eqns_approximated::Array{S,1}
     variables::OrderedDict{Q,S}
     nlsolve_static_function::Function
     static_function::Function
@@ -270,7 +343,7 @@ new_model = copy_model_struct(model)
 """
 function copy_model_struct(mod::REModelLinear)
 
-    new_model = REModelLinear(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.variables,mod.nlsolve_static_function,
+    new_model = REModelLinear(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.variables,mod.nlsolve_static_function,
                         mod.static_function,mod.dynamic_function)
 
     return new_model
@@ -279,7 +352,7 @@ end
 
 function copy_model_struct(mod::REModelPartialLinear)
 
-    new_model = REModelPartialLinear(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.variables,mod.nlsolve_static_function,
+    new_model = REModelPartialLinear(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.variables,mod.nlsolve_static_function,
                                mod.static_function,mod.dynamic_function,mod.unassigned_parameters)
 
     return new_model
@@ -288,7 +361,7 @@ end
 
 function copy_model_struct(mod::REModelPert)
 
-    new_model = REModelPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.variables,mod.nlsolve_static_function,
+    new_model = REModelPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.variables,mod.nlsolve_static_function,
                         mod.static_function,mod.dynamic_function,mod.each_eqn_function)
 
     return new_model
@@ -297,7 +370,7 @@ end
 
 function copy_model_struct(mod::REModelPartialPert)
 
-    new_model = REModelPartialPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.variables,mod.nlsolve_static_function,
+    new_model = REModelPartialPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.variables,mod.nlsolve_static_function,
                                mod.static_function,mod.dynamic_function,mod.each_eqn_function,mod.unassigned_parameters)
 
     return new_model
@@ -795,7 +868,7 @@ struct ChebyshevSolutionStoch{T<:Real,S<:Integer,N} <: ProjectionSolutionStoch
 
     variables::Array{Array{T,N},1}                   # Variables
     weights::Array{Array{T,N},1}                     # Chebyshev weights
-    integrals::Union{Array{T},Array{Array{T,1},1}}   # Integrals for computing scaled weights
+    integrals::Union{Array{T,2},Array{Array{T,2},1}} # Matrices for computing scaled weights (precomputed expectations)
     nodes::Array{Array{T,1},1}                       # Chebyshev nodes
     order::Union{S,Array{S,1}}                       # Complete polynomial / tensor-product
     domain::Union{Array{T,2},Array{T,1}}             # Domain for state variables / state variable
@@ -822,7 +895,7 @@ struct SmolyakSolutionStoch{T<:Real,S<:Integer} <: ProjectionSolutionStoch
 
     variables::Array{Array{T,1},1}       # Variables
     weights::Array{Array{T,1},1}         # Smolyak weights
-    scale_factor::Array{T,1}             # Scale factor for computing scaled weights
+    scale_factor::SparseMatrixCSC{T,Int} # Matrix for computing scaled weights (precomputed expectations)
     grid::Union{Array{T,2},Array{T,1}}   # Smolyak grid
     multi_index::Array{S,2}              # Smolyak multi index
     layer::Union{S,Array{S,1}}          # Isotropic / anisotropic
@@ -850,7 +923,7 @@ struct HyperbolicCrossSolutionStoch{T<:Real,S<:Integer} <: ProjectionSolutionSto
 
     variables::Array{Array{T,1},1}       # Variables
     weights::Array{Array{T,1},1}         # Hyperbolic cross weights
-    scale_factor::Array{T,1}             # Scale factor for computing scaled weights
+    scale_factor::SparseMatrixCSC{T,Int} # Matrix for computing scaled weights (precomputed expectations)
     grid::Union{Array{T,2},Array{T,1}}   # Hyperbolic cross grid
     multi_index::Array{S,2}              # Hyperbolic cross multi index
     layer::S                             # Number of approximation layers

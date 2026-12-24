@@ -86,7 +86,7 @@ Internal function; not exposed to users.
 """
 function vector_times_kron_prod(v::AbstractArray{T,1},a::AbstractArray{T,2},b::AbstractArray{T,2}) where {T<:Real}
 
-    p = Matrix(kron_prod_times_vector(a',b',v')')
+    p = Matrix(kron_prod_times_vector(a',b',v)')
 
     return p
 
@@ -160,7 +160,7 @@ Internal function (not actually used); not exposed to users.
 function vector_times_kron_prod(v::AbstractArray{T,1},a::AbstractArray{T,2},b::AbstractArray{T,2},c::AbstractArray{T,2}) where {T<:Real}
 
 
-    product = Matrix(kron_prod_times_vector(a',b',c',v')')
+    product = Matrix(kron_prod_times_vector(a',b',c',v)')
 
     return product
 
@@ -331,7 +331,7 @@ function trm2(x::AbstractArray{T,2}) where {T<:Real}
     y = zeros(n1,k)
     for j = 1:k
         for i = 1:k
-            @views y[:,j] += x[:,(j-1)+i+(i-1)*k^2]
+            @views y[:,j] += x[:,(j-1)*k^2+i+(i-1)*k] # Column (j,i,i): the first index is free, the last two are traced
         end
     end
 
@@ -340,23 +340,65 @@ function trm2(x::AbstractArray{T,2}) where {T<:Real}
 end
 
 """
-Computes the matrix trace.  Used for computing the fourth-order terms, hssxx, gssxx.
+Contracts two of the four index slots of the columns of x with the symmetric matrix s.  The
+columns of x are ordered as a Kronecker product of four slots, each of size m, with slot 1
+varying slowest.  'free' gives the slots of the two indices that are kept and 'summed' the slots
+of the two indices that are contracted, so that
+
+      y[:,(a-1)*m+b] = sum_{i,j} x[:,col(a,b,i,j)]*s[i,j],
+
+where col(a,b,i,j) places a, b, i, and j in the slots free[1], free[2], summed[1], and summed[2].
+Used for computing the fourth-order terms, hssxx, gssxx.
 
 Internal function; not exposed to users.
 """
-function trm3(x::AbstractArray{T,2}) where {T<:Real}
+function contract_slots(x::AbstractArray{T,2},m::S,s::AbstractArray{T,2},free::NTuple{2,S},summed::NTuple{2,S}) where {T<:Real,S<:Integer}
 
-    (n1, n2) = size(x)
-    k = Int(round(n2^(1//2)))
-
-    y = zeros(n1,k)
-    for j = 1:k
-        for i = 1:k
-            @views y[:,j] += x[:,j+(i-1)*k]
+    y    = zeros(T,size(x,1),m^2)
+    slot = zeros(S,4)
+    for a = 1:m
+        for b = 1:m
+            for i = 1:m
+                for j = 1:m
+                    if s[i,j] != 0.0
+                        slot[free[1]]   = a
+                        slot[free[2]]   = b
+                        slot[summed[1]] = i
+                        slot[summed[2]] = j
+                        col = 1 + (slot[1]-1)*m^3 + (slot[2]-1)*m^2 + (slot[3]-1)*m + (slot[4]-1)
+                        @views y[:,(a-1)*m+b] .+= s[i,j]*x[:,col]
+                    end
+                end
+            end
         end
     end
 
     return y
+
+end
+
+"""
+Returns the fourth moments, E[u_i*u_j*u_k*u_l], of a normally distributed vector, u, with mean
+zero and variance-covariance matrix s, as a vector ordered as the columns of a Kronecker product
+of four slots (slot 1 varying slowest).  Used for computing the fourth-order terms, hssss, gssss.
+
+Internal function; not exposed to users.
+"""
+function normal_fourth_moments(s::AbstractArray{T,2}) where {T<:Real}
+
+    m = size(s,1)
+    w = zeros(T,m^4)
+    for i = 1:m
+        for j = 1:m
+            for k = 1:m
+                for l = 1:m
+                    w[1 + (i-1)*m^3 + (j-1)*m^2 + (k-1)*m + (l-1)] = s[i,j]*s[k,l] + s[i,k]*s[j,l] + s[i,l]*s[j,k]
+                end
+            end
+        end
+    end
+
+    return w
 
 end
 
@@ -496,7 +538,7 @@ function create_omega5(n::S) where {S<:Integer}
 end
 
 """
-Computes y = (A[p]⊗A[p-1]⊗...⊗A[1] )*x where the elements of A and matrices and x is a conformable vector.
+Computes y = (A[p]⊗A[p-1]⊗...⊗A[1])*x where the elements of A are matrices and x is a conformable vector.
 
 Internal function; not exposed to users.
 """
@@ -693,205 +735,127 @@ function compute_variances(soln::FirstOrderSolutionStoch)
 end
 
 """
-Computes the integrals needed for precomputed quadrature for Chebyshev polynomials 
-for the case where the shocks are AR(1) and the innovations are independent.
-    
+Computes the matrix whose column n+1 holds the coefficients of T_n(u + h) on T_0(u), ...,
+T_order(u), n = 0, ..., order, where T_n is the Chebyshev polynomial of degree n.  Because
+T_n(u + h) is a polynomial of degree n in u, the representation is exact and the matrix is upper
+triangular.
+
 Internal function; not exposed to users.
 """
-function _compute_chebyshev_integrals(eps_nodes::Array{T,1},eps_weights::Array{T,1},nodes::Array{T,1},order::S,rho::T,sigma::T) where {T<:AbstractFloat,S<:Integer}
+function chebyshev_shift_matrix(order::S,h::T) where {S<:Integer,T<:AbstractFloat}
 
-    # Case where shocks are AR(1) and innovations are independent
+    n = order + 1
+    u = [cos((2*j - 1)*pi/(2*n)) for j = 1:n] # Chebyshev roots, for which discrete orthogonality is exact up to degree order
 
-    if rho == 0.0
-        rho = eps()
-    end
+    poly_u = chebyshev_polynomial(order,u)      # poly_u[j,m+1] = T_m(u_j)
+    poly_h = chebyshev_polynomial(order,u .+ h) # poly_h[j,i+1] = T_i(u_j + h)
 
-    selected_nodes = copy(nodes)
-    if length(nodes) > 2
-        selected_number = ceil(Int,length(nodes)^(1/2))
-        if isodd(length(nodes)) && iseven(selected_number)
-            selected_number -= 1
-        elseif iseven(length(nodes)) && isodd(selected_number)
-            selected_number -= 1
-        end
-        start_index = Int((length(nodes) - selected_number)/2)
-        selected_nodes = nodes[start_index+1:start_index+selected_number]
-    end
+    c = (2/n)*(poly_u'*poly_h)
+    c[1,:] ./= 2
 
-    terms_num = Array{T}(undef,length(eps_nodes))
-    integrals = Array{T,2}(undef,order+1,length(selected_nodes))
-    integrals2 = Array{T}(undef,order+1)
-    for i = 1:(order+1)
-        integrals2[i] = sum(exp.(sqrt(2)*sigma*(i-1)*eps_nodes).*eps_weights)*pi^(-1/2)
-        for j in eachindex(selected_nodes)
-            terms_num .= rho*nodes[j] .+ sqrt(2)*sigma*eps_nodes
-            terms_den = rho*nodes[j]
-            terms_num .= chebyshev_polynomial(i,terms_num)[:,i]
-            terms_den = chebyshev_polynomial(i,terms_den)[i]
-            integrals[i,j] = sum((terms_num/terms_den).*eps_weights)*pi^(-1/2)
-        end
-    end
-
-    nodetoosmall = abs.(selected_nodes) .< sqrt(eps())
-    if sum(nodetoosmall) > 0
-        if length(selected_nodes) == 1
-            integrals[:,1] .= integrals2
-        else
-            for i in eachindex(selected_nodes)
-                if nodetoosmall[i] == 1
-                    if i == 1
-                        integrals[:,i] .= integrals[:,i+1]
-                    elseif i == length(selected_nodes)
-                        integrals[:,i] .= integrals[:,i-1]
-                    else
-                        integrals[:,i] .= (integrals[:,i-1] + integrals[:,i+1])/2
-                    end
-                end
-            end
-        end
-    end
-
-    return reshape(sum(integrals,dims = 2)/length(selected_nodes),order+1)
+    return triu(c) # Entries below the diagonal are zero up to rounding error
 
 end
 
 """
-Computes the integrals needed for precomputed quadrature for Chebyshev polynomials 
-for the case where the shocks are AR(1) and the innovations are correlated.
+Computes the matrix that maps the weights of a Chebyshev polynomial in a shock, s, into the
+weights of the polynomial that gives its conditional expectation.  The shock evolves according
+to z' = (predetermined part) + sigma*e, e ~ N(0,1), with z' normalized to s' = u + d*e on the
+approximation domain, where u is the normalized predetermined part and d = 2*sigma/(ub - lb).
+E[T_n(u + d*e)] is a polynomial of degree n in u, so E[sum_n b_n*T_n(s')] = sum_m (M*b)_m*T_m(u).
+The expectation is computed with the Gauss-Hermite rule (eps_nodes, eps_weights); it is exact
+when the rule has at least (order + 1)/2 nodes.  This is the precomputation of expectations
+described in Judd, Maliar, Maliar, and Tsener (2017).
 
 Internal function; not exposed to users.
 """
-function _compute_chebyshev_integrals(eps_nodes::Array{T,1},eps_weights::Array{T,1},nodes::Array{Array{T,1},1},order::Union{S,Array{S,1}},Ρ::Array{T,2},k::Array{T,2}) where {T<:AbstractFloat,S<:Integer}
+function chebyshev_expectation_matrix(eps_nodes::Array{T,1},eps_weights::Array{T,1},order::S,sigma::T,dom::AbstractArray{T,1}) where {T<:AbstractFloat,S<:Integer}
 
-    # Case where shocks are AR(1) and innovations are correlated
-
-    n = size(k,2)
-    for i = 1:n
-        if Ρ[i,i] == 0.0
-            Ρ[i,i] = eps()
-        end
+    if dom[1] == dom[2]
+        error("The domain for each shock must have distinct upper and lower bounds.")
     end
 
-    selected_nodes = similar(nodes)
-    for i in eachindex(nodes)
-        if length(nodes[i]) > 2
-            selected_number = ceil(Int,sqrt(length(nodes[i])))
-            if isodd(length(nodes[i])) && iseven(selected_number)
-                selected_number -= 1
-            elseif iseven(length(nodes[i])) && isodd(selected_number)
-                selected_number -= 1
-            end
-            start_index = Int((length(nodes[i]) - selected_number)/2)
-            selected_nodes[i] = nodes[i][start_index+1:start_index+selected_number]
-        end
+    d = 2*sigma/(dom[1] - dom[2])
+
+    expectation_matrix = zeros(T,order+1,order+1)
+    for q in eachindex(eps_nodes)
+        expectation_matrix .+= eps_weights[q]*chebyshev_shift_matrix(order,sqrt(2)*d*eps_nodes[q])
     end
 
-    if typeof(order) == S
-        ord = Tuple(fill(order,N))
-    else
-        ord = Tuple(order)
-    end
-
-    terms_num = Array{T}(undef,length(eps_nodes))
-    integrals = Array{T}(undef,(ord.+1...,length.(selected_nodes)...))
-    integrals2 = Array{T}(undef,ord.+1)
-
-    order_prod = prod(ord.+1)
-    nodes_prod = prod(length.(selected_nodes))
-    eps_prod = length(eps_nodes)^n
-
-    for i = 1:order_prod
-        ii = ind2sub(i,ord.+1)
-        int2 = 0.0
-        for j = 1:eps_prod
-            jj = ind2sub(j,Tuple(fill(length(eps_nodes),n)))
-            eps_w = eps_weights[jj[1]]
-            eps_node = eps_nodes[jj[1]]
-            for k = 2:n
-                eps_w *= eps_weights[jj[k]]
-                eps_node = [eps_node; eps_nodes[jj[k]]]
-            end
-            int2 += exp(2^(n/2)*sqrt(det(k*k'))*collect(Tuple(ii).-1)'*(k*k')*eps_node)*eps_w*pi^(-n/2)
-        end
-        integrals2[Tuple(ii)...] = int2 # exp(collect(ii.-1)'*(k*k')*collect(ii.-1)/2) # This is the analytic expression
-    end
-
-    for i = 1:order_prod
-        ii = ind2sub(i,ord.+1)
-        for m = 1:nodes_prod
-            mm = ind2sub(m,Tuple(length.(selected_nodes)))
-            int2 = 0.0
-            node = selected_nodes[1][mm[1]]
-            for k = 2:n
-                node = [node; selected_nodes[k][mm[k]]]
-            end
-            for j = 1:eps_prod
-                jj = ind2sub(j,Tuple(fill(length(eps_nodes),n)))
-                eps_w = eps_weights[jj[1]]
-                eps_node = eps_nodes[jj[1]]
-                for k = 2:n
-                    eps_w *= eps_weights[jj[k]]
-                    eps_node = [eps_node; eps_nodes[jj[k]]]
-                end
-                terms_num = Ρ*node + sqrt(2)*k*eps_node
-                terms_den = Ρ*node
-                num = chebyshev_polynomial(ii[1],terms_num[1])[ii[1]]
-                den = chebyshev_polynomial(ii[1],terms_den[1])[ii[1]]
-                for k = 2:n
-                    num = [num; chebyshev_polynomial(ii[k],terms_num[k])[ii[k]]]
-                    den = [den; chebyshev_polynomial(ii[k],terms_den[k])[ii[k]]]
-                end
-                int2 += (prod(num)/prod(den))*eps_w*pi^(-n/2)
-            end
-            integrals[Tuple(ii)...,Tuple(mm)...] = int2
-        end
-    end
-
-    for i in eachindex(integrals)
-        ii = ind2sub(i,Tuple(size(integrals)))
-        if abs(integrals[i]) > 2.0 || isnan(integrals[i])
-            if length(integrals) == 1
-                integrals[i] = integrals2[i]
-            else
-                integrals[i] = integrals2[CartesianIndex(Tuple(ii)[1:n])]
-            end
-        end
-    end
-
-    for i = n:-1:1
-        integrals = sum(integrals,dims = (n+i))/length(selected_nodes[i])
-    end
-
-    return reshape(integrals,ord.+1)
+    return expectation_matrix/sqrt(pi)
 
 end
 
 """
-Computes the integrals needed for precomputed quadrature with Chebyshev plynomials.
+Computes the matrix that maps the weights of a tensor-product Chebyshev polynomial in ns shocks
+with correlated innovations into the weights of the polynomial that gives its conditional
+expectation.  The shocks evolve according to z' = (predetermined part) + k*e, e ~ N(0,I).  The
+matrix acts on the weights for the shock dimensions, arranged as the first ns dimensions of the
+weight array (column-major, so it is a sum of kron(C_ns,...,C_1) terms).
 
 Internal function; not exposed to users.
 """
-function compute_chebyshev_integrals(eps_nodes::Array{T,1},eps_weights::Array{T,1},nodes::Array{Array{T,1},1},order::Union{S,Array{S,1}},Ρ::Array{T,2},k::Array{T,2}) where {T<:AbstractFloat,S<:Integer}
+function chebyshev_expectation_matrix(eps_nodes::Array{T,1},eps_weights::Array{T,1},order::Array{S,1},k::Array{T,2},domain::AbstractArray{T,2}) where {T<:AbstractFloat,S<:Integer}
 
-    if !isdiag(Ρ .> sqrt(eps()))
-        error("The autoregression matrix for the shocks must be diagonal.")
+    ns = size(k,1)
+    ne = size(k,2)
+    nq = length(eps_nodes)
+
+    for i = 1:ns
+        if domain[1,i] == domain[2,i]
+            error("The domain for each shock must have distinct upper and lower bounds.")
+        end
     end
 
-    ns = size(k,2)
+    scale = 2 ./(domain[1,1:ns] - domain[2,1:ns])
 
-    if typeof(order) == S
+    expectation_matrix = zeros(T,prod(order[1:ns].+1),prod(order[1:ns].+1))
+    eps_node = Array{T,1}(undef,ne)
+    for j = 1:nq^ne
+        jj = ind2sub(j,Tuple(fill(nq,ne)))
+        eps_w = one(T)
+        for i = 1:ne
+            eps_node[i] = eps_nodes[jj[i]]
+            eps_w *= eps_weights[jj[i]]
+        end
+        h = sqrt(2)*scale.*(k*eps_node)
+        c = chebyshev_shift_matrix(order[1],h[1])
+        for i = 2:ns
+            c = kron(chebyshev_shift_matrix(order[i],h[i]),c)
+        end
+        expectation_matrix .+= eps_w*c
+    end
+
+    return expectation_matrix*pi^(-ne/2)
+
+end
+
+"""
+Computes the matrices needed for precomputed quadrature with Chebyshev polynomials.  For
+independent innovations the result is a vector holding one matrix per shock; for correlated
+innovations it is a single matrix acting on the shock dimensions jointly.
+
+Internal function; not exposed to users.
+"""
+function compute_chebyshev_integrals(eps_nodes::Array{T,1},eps_weights::Array{T,1},order::Union{S,Array{S,1}},k::Array{T,2},domain::Union{Array{T,1},Array{T,2}}) where {T<:AbstractFloat,S<:Integer}
+
+    ns = size(k,1)
+
+    if typeof(order) <: Integer
         ord = fill(order,ns)
     else
         ord = order[1:ns]
     end
 
+    dom = reshape(domain,2,:)
+
     if !isdiag(abs.(k) .> sqrt(eps())) # Correlated innovations
-        integrals = _compute_chebyshev_integrals(eps_nodes,eps_weights,nodes[1:ns],ord,Ρ,k)
+        integrals = chebyshev_expectation_matrix(eps_nodes,eps_weights,ord,k,dom)
         return integrals
     else # Uncorrelated innovations
-        integrals = Array{Array{T,1},1}(undef,ns)
+        integrals = Array{Array{T,2},1}(undef,ns)
         for i = 1:ns
-            integrals[i] = _compute_chebyshev_integrals(eps_nodes,eps_weights,nodes[i],ord[i],Ρ[i,i],k[i,i])
+            integrals[i] = chebyshev_expectation_matrix(eps_nodes,eps_weights,ord[i],k[i,i],dom[:,i])
         end
         return integrals
     end
@@ -899,18 +863,23 @@ function compute_chebyshev_integrals(eps_nodes::Array{T,1},eps_weights::Array{T,
 end
 
 """
-Uses the precomputed integrals to scale the Chebyshev weights.
+Uses the precomputed integrals to scale the Chebyshev weights, case of independent innovations.
+The shocks are the first ns state variables; the matrix for shock j acts along dimension j of
+the weight array.
 
 Internal function; not exposed to users.
 """
-function scale_chebyshev_weights(weights::Array{T,N},integrals::Array{Array{T,1},1},ns::S) where {T<:AbstractFloat,N,S<:Integer}
+function scale_chebyshev_weights(weights::Array{T,N},integrals::Array{Array{T,2},1},ns::S) where {T<:AbstractFloat,N,S<:Integer}
 
     scaled_weights = copy(weights)
 
     for j = 1:ns
-        index = [1:ndims(weights);]
+        index = [1:N;]
         index[1],index[j] = index[j],index[1]
-        scaled_weights = permutedims(integrals[j].*permutedims(scaled_weights,index),index)
+        permuted_weights = permutedims(scaled_weights,index)
+        dims = size(permuted_weights)
+        permuted_weights = reshape(integrals[j]*reshape(permuted_weights,dims[1],:),dims)
+        scaled_weights = permutedims(permuted_weights,index)
     end
 
     return scaled_weights
@@ -918,67 +887,260 @@ function scale_chebyshev_weights(weights::Array{T,N},integrals::Array{Array{T,1}
 end
 
 """
-Computes the integral factors for Smolyak and the hyperbolic cross approximation for the 
-case where the shocks are AR(1) and the innovations are independent.
+Uses the precomputed integrals to scale the Chebyshev weights, case of correlated innovations.
+The shocks are the first ns state variables; the matrix acts on those dimensions jointly.
 
 Internal function; not exposed to users.
 """
-function _compute_sparse_integrals(eps_nodes::Array{T,1},eps_weights::Array{T,1},nodes::Array{T,1},order::S,rho::T,sigma::T) where {T<:AbstractFloat,S<:Integer}
+function scale_chebyshev_weights(weights::Array{T,N},integrals::Array{T,2},ns::S) where {T<:AbstractFloat,N,S<:Integer}
 
-    # Case where shocks are AR(1) and innovations are independent
+    dims = size(weights)
+    scaled_weights = reshape(integrals*reshape(weights,prod(dims[1:ns]),:),dims)
 
-    if rho == 0.0
-        rho = eps()
-    end
-
-    terms_num = Array{T}(undef,length(eps_nodes))
-    integrals = Array{T,2}(undef,order+1,length(nodes))
-    integrals2 = Array{T}(undef,order+1)
-    for i = 1:(order+1)
-        integrals2[i] = sum(exp.(sqrt(2)*sigma*(i-1)*eps_nodes).*eps_weights)*pi^(-1/2)
-        for j in eachindex(nodes)
-            terms_num .= rho*nodes[j] .+ sqrt(2)*sigma*eps_nodes
-            terms_den = rho*nodes[j]
-            terms_num .= chebyshev_polynomial(i,terms_num)[:,i]
-            terms_den = chebyshev_polynomial(i,terms_den)[i]
-            integrals[i,j] = sum((terms_num/terms_den).*eps_weights)*pi^(-1/2)
-        end
-    end
-
-    nodetoosmall = abs.(nodes) .< sqrt(eps())
-    if sum(nodetoosmall) > 0
-        if length(nodes) == 1
-            integrals[:,1] .= integrals2
-        else
-            for i in eachindex(nodes)
-                if nodetoosmall[i] == 1
-                    if i == 1
-                        integrals[:,i] .= integrals[:,i+1]
-                    elseif i == length(nodes)
-                        integrals[:,i] .= integrals[:,i-1]
-                    else
-                        integrals[:,i] .= (integrals[:,i-1] + integrals[:,i+1])/2
-                    end
-                end
-            end
-        end
-    end
-
-    return reshape(sum(integrals,dims = 2)/length(nodes),order+1)
+    return scaled_weights
 
 end
 
 """
-Computes the integral factors needed for Smolyak and hyperbolic cross approximation.
+Computes the sparse matrix that maps the weights of a Smolyak or hyperbolic cross polynomial into
+the weights of the polynomial that gives its conditional expectation, given the degree of each
+basis function in each dimension (one row per basis function).  The innovations are independent
+and the shocks are the first ns state variables.  The expectation of a basis function involves
+only basis functions of equal or lower degree in the shock dimensions, which the Smolyak and
+hyperbolic cross bases contain.
 
 Internal function; not exposed to users.
 """
-function compute_sparse_integrals(eps_nodes,eps_weights,nx,order,grid,RHO,k)
+function sparse_expectation_matrix(eps_nodes::Array{T,1},eps_weights::Array{T,1},degrees::Array{S,2},domain::AbstractArray{T,2},k::Array{T,2}) where {T<:AbstractFloat,S<:Integer}
 
-    integrals = ones(nx,order+1)
-    for j in axes(k,2)
-        nodes = unique(grid[:,j])
-        integrals[j,:] .= _compute_sparse_integrals(eps_nodes,eps_weights,nodes,order,RHO[j,j],k[j,j])
+    ns = size(k,1)
+    N  = size(degrees,1)
+
+    expectation_matrices = Array{Array{T,2},1}(undef,ns)
+    for i = 1:ns
+        expectation_matrices[i] = chebyshev_expectation_matrix(eps_nodes,eps_weights,maximum(degrees[:,i]),k[i,i],domain[:,i])
+    end
+
+    position = Dict{Array{S,1},Int}()
+    for b = 1:N
+        position[degrees[b,:]] = b
+    end
+
+    rows = Int[]
+    cols = Int[]
+    vals = T[]
+    target = Array{S,1}(undef,size(degrees,2))
+    for b = 1:N
+        target .= degrees[b,:]
+        for m in CartesianIndices(Tuple(degrees[b,1:ns] .+ 1))
+            val = one(T)
+            for i = 1:ns
+                val *= expectation_matrices[i][m[i],degrees[b,i]+1]
+            end
+            if val != zero(T)
+                for i = 1:ns
+                    target[i] = m[i] - 1
+                end
+                if haskey(position,target) == false
+                    error("The basis does not contain the lower-degree terms needed to compute the expectation.")
+                end
+                push!(rows,position[target])
+                push!(cols,b)
+                push!(vals,val)
+            end
+        end
+    end
+
+    return sparse(rows,cols,vals,N,N)
+
+end
+
+"""
+Computes the degree of each Smolyak basis function in each dimension, in the order used by
+SmolyakApprox: block by block (one block per row of the multi-index), and within a block as the
+Kronecker product, over the dimensions, of the degrees introduced at each dimension's level, the
+last dimension fastest.
+
+Internal function; not exposed to users.
+"""
+function smolyak_degrees(multi_index::Array{S,2}) where {S<:Integer}
+
+    d = size(multi_index,2)
+
+    degrees = zeros(S,0,d)
+    for j in axes(multi_index,1)
+        block = zeros(S,1,0)
+        for i = 1:d
+            if multi_index[j,i] == 1
+                new_degrees = [0]
+            else
+                new_degrees = collect(SmolyakApprox.m_i(multi_index[j,i]-1):SmolyakApprox.m_i(multi_index[j,i])-1)
+            end
+            new_block = zeros(S,0,i)
+            for a in axes(block,1)
+                for p in new_degrees
+                    new_block = [new_block; [block[a,:]; p]']
+                end
+            end
+            block = new_block
+        end
+        degrees = [degrees; block]
+    end
+
+    return degrees
+
+end
+
+"""
+Computes the degree of each hyperbolic cross basis function in each dimension, in the order used
+by HyperbolicCrossApprox: block by block (one block per row of the multi-index), and within a
+block as the Kronecker product, over the dimensions, of degree 0 when the index is 0 and degrees
+2m-1 and 2m when the index m >= 1, the last dimension fastest.
+
+Internal function; not exposed to users.
+"""
+function hcross_degrees(multi_index::Array{S,2}) where {S<:Integer}
+
+    d = size(multi_index,2)
+
+    degrees = zeros(S,0,d)
+    for j in axes(multi_index,1)
+        block = zeros(S,1,0)
+        for i = 1:d
+            if multi_index[j,i] == 0
+                new_degrees = [0]
+            else
+                new_degrees = [2*multi_index[j,i]-1, 2*multi_index[j,i]]
+            end
+            new_block = zeros(S,0,i)
+            for a in axes(block,1)
+                for p in new_degrees
+                    new_block = [new_block; [block[a,:]; p]']
+                end
+            end
+            block = new_block
+        end
+        degrees = [degrees; block]
+    end
+
+    return degrees
+
+end
+
+"""
+Uses precomputed quadrature to construct the matrix that scales the weights of Smolyak
+polynomials.
+
+Internal function; not exposed to users.
+"""
+function smolyak_weight_scale_factors(eps_nodes::Array{T,1},eps_weights::Array{T,1},multi_index::Array{S,2},domain::Union{Array{T,1},Array{T,2}},k::Array{T,2}) where {T<:AbstractFloat,S<:Integer}
+
+    weight_scale_factor = sparse_expectation_matrix(eps_nodes,eps_weights,smolyak_degrees(multi_index),reshape(domain,2,:),k)
+
+    return weight_scale_factor
+
+end
+
+"""
+Uses precomputed quadrature to construct the matrix that scales the weights of hyperbolic cross
+polynomials.
+
+Internal function; not exposed to users.
+"""
+function hcross_weight_scale_factors(eps_nodes::Array{T,1},eps_weights::Array{T,1},multi_index::Array{S,2},domain::Union{Array{T,1},Array{T,2}},k::Array{T,2}) where {T<:AbstractFloat,S<:Integer}
+
+    weight_scale_factor = sparse_expectation_matrix(eps_nodes,eps_weights,hcross_degrees(multi_index),reshape(domain,2,:),k)
+
+    return weight_scale_factor
+
+end
+
+"""
+Uses the precomputed scale factors to scale the weights in either Smolyak or hyperbolic cross
+polynomials.
+
+Internal function; not exposed to users.
+"""
+function scale_sparse_weights(weights::Array{T,1},weight_scale_factor::SparseMatrixCSC{T,Int}) where {T<:AbstractFloat}
+
+    scaled_weights = weight_scale_factor*weights
+
+    return scaled_weights
+
+end
+
+"""
+Computes the matrix P whose element (i,j) is E[phi_j(x_i + sigma*e)], e ~ N(0,1), where phi_j
+is the piecewise linear basis function (hat function) for node j, extrapolated linearly beyond
+the end nodes as in PiecewiseLinearApprox.  For a piecewise linear function with values y at the
+nodes, P*y gives its conditional expectation at each node.  Each linear piece is integrated
+against the normal density in closed form.
+
+Internal function; not exposed to users.
+"""
+function piecewise_linear_expectation_matrix(x::Array{T,1},sigma::T) where {T<:AbstractFloat}
+
+    n = length(x)
+    if n < 2
+        error("Piecewise linear approximation needs at least two nodes for each shock.")
+    end
+    if !issorted(x)
+        error("The nodes must be in increasing order.")
+    end
+
+    if sigma == zero(T)
+        return eye(T,n)
+    end
+
+    dist = Normal()
+
+    expectation_matrix = zeros(T,n,n)
+    for i = 1:n
+        m = x[i]
+        for t = 0:n # Pieces: (-Inf,x[1]], [x[1],x[2]], ..., [x[n],Inf); piece t lies between l and r and uses nodes a and b
+            if t == 0
+                a = 1
+                b = 2
+                l = -T(Inf)
+                r = x[1]
+            elseif t == n
+                a = n-1
+                b = n
+                l = x[n]
+                r = T(Inf)
+            else
+                a = t
+                b = t+1
+                l = x[t]
+                r = x[t+1]
+            end
+            lo = (l - m)/sigma
+            hi = (r - m)/sigma
+            prob = cdf(dist,hi) - cdf(dist,lo)          # Pr(l < z < r)
+            dens = sigma*(pdf(dist,lo) - pdf(dist,hi))  # E[(z - m)*1(l < z < r)]
+            h = x[b] - x[a]
+            expectation_matrix[i,a] += ((x[b] - m)*prob - dens)/h
+            expectation_matrix[i,b] += ((m - x[a])*prob + dens)/h
+        end
+    end
+
+    return expectation_matrix
+
+end
+
+"""
+Computes the matrices needed for precomputed quadrature using piecewise linear approximation,
+one per shock.  The innovations are independent and the shocks are the first ns state variables.
+
+Internal function; not exposed to users.
+"""
+function compute_piecewise_linear_integrals(nodes::Array{Array{T,1},1},k::Array{T,2}) where {T<:AbstractFloat}
+
+    ns = size(k,1)
+
+    integrals = Array{Array{T,2},1}(undef,ns)
+    for i = 1:ns
+        integrals[i] = piecewise_linear_expectation_matrix(nodes[i],abs(k[i,i]))
     end
 
     return integrals
@@ -986,128 +1148,26 @@ function compute_sparse_integrals(eps_nodes,eps_weights,nx,order,grid,RHO,k)
 end
 
 """
-Uses the precomputed integrals to construct the scale factors for Smolyak polynomials.
+Uses the precomputed matrices to turn the values of a piecewise linear function at the nodes
+into the values of its conditional expectation.  The matrix for shock j acts along dimension j
+of the array of values.
 
 Internal function; not exposed to users.
 """
-function smolyak_weight_scale_factors(eps_nodes,eps_weights,multi_index,nx,grid,RHO,sigma)
+function scale_piecewise_linear_values(values::Array{T,N},integrals::Array{Array{T,2},1},ns::S) where {T<:AbstractFloat,N,S<:Integer}
 
-    unique_multi_index = sort(unique(multi_index))
-    unique_orders = SmolyakApprox.m_i(unique_multi_index) .- 1
+    expected_values = copy(values)
 
-    # Here we construct the base integrals
-
-    base_integrals = Array{Array{Float64,2}}(undef,length(unique_orders))
-    for i in eachindex(unique_orders)
-        base_integrals[i] = compute_sparse_integrals(eps_nodes,eps_weights,nx,unique_orders[i],grid,RHO,sigma)
+    for j = 1:ns
+        index = [1:N;]
+        index[1],index[j] = index[j],index[1]
+        permuted_values = permutedims(expected_values,index)
+        dims = size(permuted_values)
+        permuted_values = reshape(integrals[j]*reshape(permuted_values,dims[1],:),dims)
+        expected_values = permutedims(permuted_values,index)
     end
 
-    # Compute the unique polynomial terms from the base polynomials
-
-    unique_base_integrals = Array{Array{Float64,2}}(undef,length(unique_orders))
-    for i = length(unique_orders):-1:2
-        unique_base_integrals[i] = base_integrals[i][:,size(base_integrals[i-1],2)+1:end]
-    end
-    unique_base_integrals[1] = base_integrals[1]
-
-    # Construct the first row of the interplation matrix
-
-    new_integrals = unique_base_integrals[multi_index[1,1]][1,:]
-    for i = 2:size(multi_index,2)
-        new_integrals = kron(new_integrals,unique_base_integrals[multi_index[1,i]][i,:])
-    end
-
-    weight_scale_factor = copy(new_integrals)
-
-    # Iterate over nodes, doing the above three steps at each iteration
-
-    for j = 2:size(multi_index,1)
-
-        new_integrals = unique_base_integrals[multi_index[j,1]][1,:]
-        for i = 2:size(multi_index,2)
-            new_integrals = kron(new_integrals,unique_base_integrals[multi_index[j,i]][i,:])
-        end
-        weight_scale_factor = [weight_scale_factor; new_integrals]
-
-    end
-
-    return weight_scale_factor
-
-end
-
-"""
-Uses the precomputed integrals to construct the scale factors for hyperbolic cross polynomials.
-
-Internal function; not exposed to users.
-"""
-function hcross_weight_scale_factors(eps_nodes,eps_weights,multi_index,nx,grid,RHO,sigma)
-
-    T = eltype(eps_nodes)
-
-    n = 2*maximum(multi_index,dims = 1) .+ 1
-    (N, d) = HyperbolicCrossApprox.determine_grid_size(multi_index)
-
-    base_integrals = Array{Array{T,2},1}(undef,d)
-    unique_base_integrals = Array{Array{T,1},2}(undef,size(multi_index))
-
-    # Construct the base polynomials
-
-    for i = 1:d
-        base_integrals[i] = compute_sparse_integrals(eps_nodes,eps_weights,nx,n[i]-1,grid,RHO,sigma)
-    end
-
-    # Compute the unique polynomial terms from the base polynomials
-
-    for i in axes(multi_index,1)
-        for j = 1:d
-            if multi_index[i,j] == 0
-                unique_base_integrals[i,j] = [base_integrals[j][1]]
-            else
-                unique_base_integrals[i,j] = [base_integrals[j][2*multi_index[i,j]],base_integrals[j][2*multi_index[i,j]+1]]
-            end
-        end
-    end
-
-    # Construct the first row of the interplation matrix
-
-    weight_scale_factor = Array{T,1}(undef,N)
-    l = 1
-    @inbounds for j in axes(multi_index,1)
-        new_integrals = unique_base_integrals[j,1]
-        for i = 2:d
-            new_integrals = kron(new_integrals,unique_base_integrals[j,i])
-        end
-        m = length(new_integrals)
-        weight_scale_factor[l:l+m-1] = new_integrals
-        l += m
-    end
-
-    return weight_scale_factor
-
-end
-
-"""
-Uses the precomputed scale factors to scale the weight in either Smolyak or hyperbolic cross polynomials.
-
-Internal function; not exposed to users.
-"""
-function scale_sparse_weights(weights,weight_scale_factor)
-
-    scaled_weights = weights.*weight_scale_factor
-
-end
-
-"""
-Computes the integrals needed for precomputed quadrature using piecewise linear approximation.
-
-Internal function; not exposed to users.
-"""
-function compute_piecewise_linear_integrals(eps_nodes,eps_weights,sigma)
-
-    integral = 1.0
-    #integral = sum(exp.(sqrt(2)*sigma*eps_nodes).*eps_weights)*pi^(-1/2)
-
-    return integral
+    return expected_values
 
 end
 

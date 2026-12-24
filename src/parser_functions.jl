@@ -1,6 +1,118 @@
 ################# Parser functions ######################
 
 """
+Returns the index just past the numeric literal that begins at index 'i' of 'str'.  The
+literal can contain digits, a decimal point, underscores, and an exponent (e.g. 1.5e-3), so
+that the 'e' in a number is never mistaken for a name.
+
+Internal function; not exposed to users.
+"""
+function skip_number(str::AbstractString,i::S) where {S<:Integer}
+
+    j = i
+    while j <= lastindex(str) && (isdigit(str[j]) || str[j] == '.' || str[j] == '_')
+        j = nextind(str,j)
+    end
+    if j <= lastindex(str) && str[j] in ('e','E','f')
+        k = nextind(str,j)
+        if k <= lastindex(str) && str[k] in ('+','-')
+            k = nextind(str,k)
+        end
+        if k <= lastindex(str) && isdigit(str[k])
+            while k <= lastindex(str) && isdigit(str[k])
+                k = nextind(str,k)
+            end
+            j = k
+        end
+    end
+
+    return j
+
+end
+
+"""
+Replaces every occurrence of the name 'name' in 'str' with 'replacement', where a name is
+matched only as a whole identifier, never as part of a longer identifier (the 's' in 'sqrt')
+or of a number (the 'e' in '1.5e-3').  If 'suffix' is given, such as "(+1)", only occurrences
+of the name that are immediately followed by the suffix are replaced, along with the suffix.
+
+Internal function; not exposed to users.
+"""
+function replace_name(str::AbstractString,name::AbstractString,replacement::AbstractString,suffix::AbstractString = "")
+
+    new_str = ""
+    i       = firstindex(str)
+    while i <= lastindex(str)
+        c = str[i]
+        if isdigit(c) || (c == '.' && nextind(str,i) <= lastindex(str) && isdigit(str[nextind(str,i)])) # A number
+            j = skip_number(str,i)
+            new_str = string(new_str,SubString(str,i,prevind(str,j)))
+            i = j
+        elseif Base.is_id_start_char(c) # An identifier
+            j = nextind(str,i)
+            while j <= lastindex(str) && Base.is_id_char(str[j]) && str[j] != '!'
+                j = nextind(str,j)
+            end
+            token = SubString(str,i,prevind(str,j))
+            if token == name && startswith(SubString(str,j),suffix)
+                new_str = string(new_str,replacement)
+                i = j + ncodeunits(suffix)
+            else
+                new_str = string(new_str,token)
+                i = j
+            end
+        else # Any other character
+            new_str = string(new_str,c)
+            i = nextind(str,i)
+        end
+    end
+
+    return new_str
+
+end
+
+"""
+Checks whether the name 'name' appears in 'str' as a whole identifier, optionally followed by
+'suffix'.
+
+Internal function; not exposed to users.
+"""
+function contains_name(str::AbstractString,name::AbstractString,suffix::AbstractString = "")
+
+    return replace_name(str,name,"",suffix) != str
+
+end
+
+"""
+Splits a line at the separators "," and ";", but only where they are not enclosed in
+parentheses or brackets, so that terms such as max(a,b) are kept intact.  Empty pieces are
+dropped.
+
+Internal function; not exposed to users.
+"""
+function split_top_level(line::Q) where {Q<:AbstractString}
+
+    pieces = String[]
+    depth  = 0
+    start  = firstindex(line)
+    for i in eachindex(line)
+        c = line[i]
+        if c in ('(','[','{')
+            depth += 1
+        elseif c in (')',']','}')
+            depth -= 1
+        elseif c in (',',';') && depth == 0
+            push!(pieces,String(strip(SubString(line,start,prevind(line,i)))))
+            start = nextind(line,i)
+        end
+    end
+    push!(pieces,String(strip(SubString(line,start))))
+
+    return [p for p in pieces if p != ""]
+
+end
+
+"""
 Opens the model file and reads the contents, which are stored in a vector of strings.
 
 This function also deals with comments, empty lines, and blank lines.
@@ -58,7 +170,7 @@ function open_model_file(path::Q) where {Q<:AbstractString}
                         model_array[j] = string(components[1])
                     end
                 elseif j == comment_block_finish[i]
-                    components = split(model_array[comment_block_start[i]],"=#")
+                    components = split(model_array[comment_block_finish[i]],"=#")
                     if length(components) ==1 || components[2] == "" 
                         model_array[j] = ""
                     else
@@ -80,10 +192,10 @@ function open_model_file(path::Q) where {Q<:AbstractString}
         end
     end
 
-    # Identify lines that contain only spaces
+    # Identify lines that contain only white space (spaces, tabs)
 
     for i in eachindex(model_array)
-        if unique(model_array[i]) == [' '] # line contains only space characters
+        if all(isspace,model_array[i]) # line contains only white space characters
             model_array[i] = "" # Make it a blank line
         end
     end
@@ -120,14 +232,15 @@ Finds the position in the model's string-vector where the model-term 'end' appea
 function searches the model's string-vector beginning from line 'startfrom' and returns 
 the line where the next 'end' occurs, signifying the end of a specification block.
 
-White space at the start of a line is ignored.
+White space around 'end' is ignored.  The line must contain only 'end', so that names
+beginning with "end" (e.g. endow) do not close the block.
 
 Internal function; not exposed to users.
 """
 function find_end(model_array::Array{Q,1},startfrom::S) where {Q<:AbstractString,S<:Integer}
 
     for end_location in startfrom:length(model_array)
-        if startswith(strip(model_array[end_location]),"end") == true
+        if strip(model_array[end_location]) == "end"
             return end_location
         end
     end
@@ -145,6 +258,12 @@ Internal function; not exposed to users.
 """
 function get_variables(model_array::Array{Q,1},term::Q) where {Q<:AbstractString}
 
+    # Deterministic models may omit the shocks: block altogether
+
+    if term == "shocks:" && !any(y -> contains(y,term),model_array)
+        return String[]
+    end
+
     model_block_begins = find_term(model_array,term) + 1              # Starts the line after the term is located
     model_block_ends   = find_end(model_array,model_block_begins) - 1 # Ends the line before 'end' is located
 
@@ -158,33 +277,22 @@ function get_variables(model_array::Array{Q,1},term::Q) where {Q<:AbstractString
 
     model_block = model_array[model_block_begins:model_block_ends]
 
-    # Remove any trailing variable separators: "," or ";".
+    # Extract the names and place them in a vector (separators are "," or ";"; empty entries are dropped)
 
+    variables = String[]
     for i in eachindex(model_block)
-        if endswith(model_block[i],union(",",";"))
-            model_block[i] = model_block[i][1:end-1]
-        end
-    end
-
-    # Extract the names and place them in a vector
-
-    variables = String.(strip.(split(model_block[1],union(",",";"))))
-    variables = [i for i in variables if i != ""]
-    for i = 2:length(model_block)
-        new_variables = String.(strip.(split(model_block[i],union(",",";"))))
-        new_variables = [i for i in new_variables if i != ""]
-        variables     = [variables; new_variables]
+        variables = [variables; split_top_level(model_block[i])]
     end
 
     # Check whether names are repeated
 
     if length(variables) != length(unique(variables))
-        error("Some $(term[1:end-1]) names are repreated.")
+        error("Some $(term[1:end-1]) names are repeated.")
     end
 
     # Check to ensure that variables contains non-empty string elements
 
-    if length(variables) == 1 && variables[1] == ""
+    if isempty(variables)
         if term in ("shocks:", "states:")
             return String[]
         else
@@ -197,8 +305,8 @@ function get_variables(model_array::Array{Q,1},term::Q) where {Q<:AbstractString
 end
 
 """
-Extracts the names and values for each of the model's parameters.  The parameter names are 
-sorted so that larger names come first.
+Extracts the names and values for each of the model's parameters, in the order in which they
+are declared.  Parameters without a value are assigned the placeholder p[k].
 
 Internal function; not exposed to users.
 """
@@ -212,20 +320,12 @@ function get_parameters_and_values(model_array::Array{Q,1},term::Q) where {Q<:Ab
 
     parameter_block = model_array[parameter_block_begin:parameter_block_end]
 
-    # Remove any trailing separators: "," or ";".
+    # Separate the entries (separators are "," or ";", but not inside parentheses, e.g. max(a,b);
+    # empty entries are dropped)
 
+    revised_parameter_block = String[]
     for i in eachindex(parameter_block)
-        if endswith(parameter_block[i],union(",",";"))
-            parameter_block[i] = parameter_block[i][1:end-1]
-        end
-    end
-
-    revised_parameter_block = String.(strip.(split(parameter_block[1],union(",",";"))))
-    revised_parameter_block = [i for i in revised_parameter_block if i != ""]
-    for i = 2:length(parameter_block)
-        new_revised_parameter_block = String.(strip.(split(parameter_block[i],union(",",";"))))
-        new_revised_parameter_block = [i for i in new_revised_parameter_block if i != ""]
-        revised_parameter_block     = [revised_parameter_block; new_revised_parameter_block]
+        revised_parameter_block = [revised_parameter_block; split_top_level(parameter_block[i])]
     end
 
     # Extract the parameter names and values, making note of any parameters with unassigned values
@@ -242,7 +342,7 @@ function get_parameters_and_values(model_array::Array{Q,1},term::Q) where {Q<:Ab
             push!(unassigned_parameters,parameters[i])
             unassigned_parameter_index += 1
         else
-            pair = strip.(split(revised_parameter_block[i],"="))
+            pair = strip.(split(revised_parameter_block[i],"=",limit=2))
             if pair[2] == "" # No value has been assigned to the parameter
                 parameters[i] = pair[1]
                 values[i]     = "p[$unassigned_parameter_index]" # p is a reserved name
@@ -280,39 +380,34 @@ function get_equations(model_array::Array{Q,1},term::Q) where {Q<:AbstractString
 
     equation_block = model_array[equation_block_begin:equation_block_end]
 
-    # Remove any trailing separators: "," or ";".
+    # Unify the bracketing: square brackets become round parentheses
 
     for i in eachindex(equation_block)
-        if endswith(equation_block[i],union(",",";"))
-            equation_block[i] = equation_block[i][1:end-1]
-        end
+        equation_block[i] = replace(equation_block[i],"[" => "(")
+        equation_block[i] = replace(equation_block[i],"]" => ")")
     end
 
-    # Extract the equations and place them in a vector
+    # Extract the equations and place them in a vector (separators are "," or ";", but not inside
+    # parentheses, e.g. max(a,b); empty entries are dropped)
 
-    equations = String.(strip.(split(equation_block[1],union(",",";"))))
-    for i = 2:length(equation_block)
-        equations = [equations; String.(strip.(split(equation_block[i],union(",",";"))))]
-    end
-
-    # For every model equation: 1) unify the bracketing; 2) check whether the open- close-parentheses are balanced.
-
+    equations = String[]
     for i in eachindex(equation_block)
+        equations = [equations; split_top_level(equation_block[i])]
+    end
 
-        if occursin("[",equations[i]) == true # Replace open square bracket with open round parenthesis
-            equations[i] = replace(equations[i],"[" => "(")
-        elseif occursin("]",equations[i]) == true # Replace close square bracket with close round parenthesis
-            equations[i] = replace(equations[i],"]" => ")")
-        end
+    # For every model equation check that it contains an equals sign and that the open- and
+    # close-parentheses are balanced.
+
+    for i in eachindex(equations)
 
         if occursin("=",equations[i]) == false # Check that each equation contains an equals sign
-            error("Equation line $i does not contain an '=' sign.")
+            error("Equation $i, $(equations[i]), does not contain an '=' sign.")
         end
 
         n_open_paren   = length(findall("(",equations[i]))
         n_closed_paren = length(findall(")",equations[i]))
         if n_open_paren != n_closed_paren # Check whether parentheses are balanced
-            error("Equation line $i has $n_open_paren open parentheses and $n_closed_paren closed parentheses.")
+            error("Equation $i, $(equations[i]), has $n_open_paren open parentheses and $n_closed_paren closed parentheses.")
         end
 
     end
@@ -337,16 +432,18 @@ function get_solvers(model_array::Array{Q,1}, term::Q) where {Q<:AbstractString}
         solvers_line = locations[1]
     end
 
-    if occursin("Linear", model_array[solvers_line]) || occursin("linear", model_array[solvers_line])
+    solvers = lowercase(strip(split(model_array[solvers_line], term, limit = 2)[2]))
+
+    if solvers == "linear"
         return "Linear"
-    elseif occursin("Perturbation", model_array[solvers_line]) || occursin("perturbation", model_array[solvers_line])
+    elseif solvers == "perturbation"
         return "Perturbation"
-    elseif occursin("Projection", model_array[solvers_line]) || occursin("projection", model_array[solvers_line])
+    elseif solvers == "projection"
         return "Projection"
-    elseif occursin("Any", model_array[solvers_line]) || occursin("any", model_array[solvers_line])
+    elseif solvers == "any"
         return "Any"
     else
-        error("The specified solver is unknown.")
+        error("The specified solver is unknown; use Any, Linear, Perturbation, or Projection.")
     end
 end
 
@@ -370,17 +467,32 @@ function reorder_equations(equations::Array{Q,1},shocks::Array{Q,1},states::Arra
 
 end
 
+"""
+Records, for one equation, whether the state or jump 'name' appears lagged, current, and/or led.
+Names are matched as whole identifiers, so a name that is part of a longer name is not counted.
+
+Internal function; not exposed to users.
+"""
+function name_timing(equation::AbstractString,name::AbstractString)
+
+    lagged  = contains_name(equation,name,"(-1)")
+    led     = contains_name(equation,name,"(+1)")
+    junk    = replace_name(replace_name(equation,name," ","(-1)"),name," ","(+1)")
+    current = contains_name(junk,name)
+
+    return lagged, current, led
+
+end
+
 function catalogue_equations(equations,states,jumps,parameters) # Deterministic models
 
-    junk_equations = copy(equations)
-
     if length(states) > 0
-        combined_names = [states;jumps;parameters;["log", "exp", "deriv"]]
+        combined_names = [states;jumps]
     else
-        combined_names = [jumps;parameters;["log", "exp", "deriv"]]
+        combined_names = [jumps;]
     end
 
-    combined_names .= combined_names[sortperm(length.(combined_names),rev=true)] # sort the names according to their length, longest to shortest
+    combined_names = combined_names[sortperm(length.(combined_names),rev=true)] # sort the names according to their length, longest to shortest
 
     n_eqns = length(equations) # number of equations
 
@@ -401,39 +513,18 @@ function catalogue_equations(equations,states,jumps,parameters) # Deterministic 
 
     for name in combined_names
         for i in 1:n_eqns
-            if occursin(name,junk_equations[i]) == true
-                if name in parameters
-                    junk_equations[i] = replace(junk_equations[i],name => ":")
-                elseif name in states
-                    if occursin("$name(-1)",junk_equations[i]) == true
-                        n_lag_states_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(-1)" => ":")
-                    end
-                    if occursin("$name(+1)",junk_equations[i]) == true
-                        n_future_states_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(+1)" => ":")
-                    end
-                    if occursin(name,junk_equations[i]) == true
-                        n_states_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i], name => ":")
-                        push!(states_info[i],name)
-                    end
-                elseif name in jumps
-                    if occursin("$name(-1)",junk_equations[i]) == true
-                        n_lag_jumps_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(-1)" => ":")
-                    end
-                    if occursin("$name(+1)",junk_equations[i]) == true
-                        n_future_jumps_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(+1)" => ":")
-                    end
-                    if occursin(name,junk_equations[i]) == true
-                        n_jumps_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i], name => ":")
-                    end
-                else
-                    junk_equations[i] = replace(junk_equations[i], name => ":")
+            lagged, current, led = name_timing(equations[i],name)
+            if name in states
+                n_lag_states_info[i]    += lagged
+                n_future_states_info[i] += led
+                if current == true
+                    n_states_info[i] += 1
+                    push!(states_info[i],name)
                 end
+            else
+                n_lag_jumps_info[i]    += lagged
+                n_future_jumps_info[i] += led
+                n_jumps_info[i]        += current
             end
         end
     end
@@ -444,15 +535,13 @@ end
 
 function catalogue_equations(equations,shocks,states,jumps,parameters) # Stochastic models
 
-    junk_equations = copy(equations)
-
     if length(states) > 0
-        combined_names = [shocks;states;jumps;parameters;["log", "exp", "deriv"]]
+        combined_names = [shocks;states;jumps]
     else
-        combined_names = [shocks;jumps;parameters;["log", "exp", "deriv"]]
+        combined_names = [shocks;jumps]
     end
 
-    combined_names .= combined_names[sortperm(length.(combined_names),rev=true)] # sort the names according to their length, longest to shortest
+    combined_names = combined_names[sortperm(length.(combined_names),rev=true)] # sort the names according to their length, longest to shortest
 
     n_eqns = length(equations) # number of equations
 
@@ -475,42 +564,24 @@ function catalogue_equations(equations,shocks,states,jumps,parameters) # Stochas
 
     for name in combined_names
         for i in 1:n_eqns
-            if occursin(name,junk_equations[i]) == true
-                if name in parameters
-                    junk_equations[i] = replace(junk_equations[i],name => ":")
-                elseif name in states
-                    if occursin("$name(-1)",junk_equations[i]) == true
-                        n_lag_states_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(-1)" => ":")
-                    end
-                    if occursin("$name(+1)",junk_equations[i]) == true
-                        n_future_states_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(+1)" => ":")
-                    end
-                    if occursin(name,junk_equations[i]) == true
+            if name in shocks
+                if contains_name(equations[i],name) == true
+                    n_shocks_info[i] += 1
+                    push!(shocks_info[i],name)
+                end
+            else
+                lagged, current, led = name_timing(equations[i],name)
+                if name in states
+                    n_lag_states_info[i]    += lagged
+                    n_future_states_info[i] += led
+                    if current == true
                         n_states_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i], name => ":")
                         push!(states_info[i],name)
                     end
-                elseif name in jumps
-                    if occursin("$name(-1)",junk_equations[i]) == true
-                        n_lag_jumps_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(-1)" => ":")
-                    end
-                    if occursin("$name(+1)",junk_equations[i]) == true
-                        n_future_jumps_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i],"$name(+1)" => ":")
-                    end
-                    if occursin(name,junk_equations[i]) == true
-                        n_jumps_info[i] += 1
-                        junk_equations[i] = replace(junk_equations[i], name => ":")
-                    end
-                elseif name in shocks
-                    n_shocks_info[i] += 1
-                    junk_equations[i] = replace(junk_equations[i], name => ":")
-                    push!(shocks_info[i],name)
                 else
-                    junk_equations[i] = replace(junk_equations[i], name => ":")
+                    n_lag_jumps_info[i]    += lagged
+                    n_future_jumps_info[i] += led
+                    n_jumps_info[i]        += current
                 end
             end
         end
@@ -556,6 +627,14 @@ function _reorder_equations(equations::Array{Q,1},states::Array{Q,1},jumps::Arra
         if length(states_info[i]) > 0
             new_states = setdiff(states_info[i],reordered_states)
             reordered_states = [reordered_states;new_states]
+        end
+    end
+
+    # A state that never appears without a lead or a lag would otherwise be dropped silently
+
+    for name in states
+        if !(name in reordered_states)
+            error("The state variable $name does not appear in any equation with its current (time-t) value.")
         end
     end
 
@@ -636,6 +715,14 @@ function _reorder_equations(equations::Array{Q,1},shocks::Array{Q,1},states::Arr
         end
     end
 
+    # A state that never appears without a lead or a lag would otherwise be dropped silently
+
+    for name in states
+        if !(name in reordered_states)
+            error("The state variable $name does not appear in any equation with its current (time-t) value.")
+        end
+    end
+
     return reordered_equations, reordered_states, reordered_shocks
 
 end
@@ -657,16 +744,14 @@ function deal_with_lags(equations::Array{Q,1},states::Array{Q,1},jumps::Array{Q,
 
     n_variables = length(variables)
 
-    lag_variables = string.(sorted_variables,"(-1)")
-    
     reorganized_equations = copy(equations)
 
     # First we determine if any equation contains a lagged variable.
 
     model_has_lags = false
     for i in eachindex(reorganized_equations)
-        for j in lag_variables
-            if occursin(j,reorganized_equations[i]) == true
+        for j in sorted_variables
+            if contains_name(reorganized_equations[i],j,"(-1)") == true
                 model_has_lags = true
             end
         end
@@ -684,12 +769,15 @@ function deal_with_lags(equations::Array{Q,1},states::Array{Q,1},jumps::Array{Q,
         for j in 1:n_variables
             flag = false
             for i in eachindex(equations)
-                if occursin(lag_variables[j],reorganized_equations[i]) == true
-                    reorganized_equations[i] = replace(reorganized_equations[i],lag_variables[j] => string(sorted_variables[j],"lag"))
+                if contains_name(reorganized_equations[i],sorted_variables[j],"(-1)") == true
+                    reorganized_equations[i] = replace_name(reorganized_equations[i],sorted_variables[j],string(sorted_variables[j],"lag"),"(-1)")
                     flag = true
                 end
             end
             if flag == true
+                if string(sorted_variables[j],"lag") in variables
+                    error("The lagged variable $(sorted_variables[j])(-1) is renamed $(sorted_variables[j])lag, but $(sorted_variables[j])lag is already a variable name.")
+                end
                 push!(new_states,string(sorted_variables[j],"lag"))
                 push!(new_eqns,string(sorted_variables[j],"lag(+1) = ",sorted_variables[j]))
             end
@@ -727,7 +815,7 @@ function get_re_model_primatives(model_array::Array{Q,1}) where {Q<:AbstractStri
     # Check that every state variable enters at least one equation
 
     for i in states
-        if sum(occursin.(i,equations)) == false
+        if !any(contains_name.(equations,i))
             error("The state variable $i is not in any equation.")
         end
     end
@@ -735,17 +823,31 @@ function get_re_model_primatives(model_array::Array{Q,1}) where {Q<:AbstractStri
     # Check that every jump variable enters at least one equation
 
     for i in jumps
-        if sum(occursin.(i,equations)) == false
+        if !any(contains_name.(equations,i))
             error("The jump variable $i is not in any equation.")
+        end
+    end
+
+    # Check that every shock enters at least one equation
+
+    for i in shocks
+        if !any(contains_name.(equations,i))
+            error("The shock $i is not in any equation.")
         end
     end
 
     # Check that every parameter enters at least one equation or is used to define another parameter
 
     for i in parameters
-        if sum(occursin.(i,equations)) + sum(occursin.(i,parametervalues)) == 0 # Recall that at this stage parametervalues can be convolutions of parameters
+        if !any(contains_name.(equations,i)) && !any(contains_name.(parametervalues,i)) # Recall that at this stage parametervalues can be convolutions of parameters
             println("Warning: The parameter $i is not in any equation.")
         end
+    end
+
+    # Check that the number of equations equals the number of variables
+
+    if length(equations) != length(states) + length(jumps)
+        error("The model has $(length(equations)) equations but $(length(states) + length(jumps)) variables (states plus jumps).")
     end
 
     # Check whether there are name overlaps across shocks, states, jumps, parameters
@@ -771,6 +873,14 @@ function get_re_model_primatives(model_array::Array{Q,1}) where {Q<:AbstractStri
     reordered_equations, reordered_states, reordered_shocks           = reorder_equations(equations,shocks,states,jumps,parameters)
     reorganized_equations, expanded_states, jumps, expanded_variables = deal_with_lags(reordered_equations,reordered_states,jumps)
 
+    # Check that the states created for lagged variables do not clash with parameter or shock names
+
+    for name in setdiff(expanded_states,reordered_states)
+        if name in parameters || name in shocks
+            error("The lagged variable $(name[1:end-3])(-1) is renamed $name, but $name is already a parameter or shock name.")
+        end
+    end
+
     re_model_primatives = REModelPrimatives(expanded_states,jumps,reordered_shocks,expanded_variables,parameters,parametervalues,reorganized_equations,unassigned_parameters,solvers)
 
     return re_model_primatives
@@ -778,53 +888,25 @@ function get_re_model_primatives(model_array::Array{Q,1}) where {Q<:AbstractStri
 end
 
 """
-Repackages the model's equations, replaces parameter names with parameter values.
+Resolves parameters that are defined in terms of other parameters, so that every parameter 
+value is expressed in terms of numbers (and placeholders p[k] for unassigned parameters) only.  
+Names are matched as whole identifiers.
 
 Internal function; not exposed to users.
 """
-function repackage_equations(model::DSGEModelPrimatives)
+function resolve_parameter_values(parameters::Array{Q,1},parametervalues::Array{Q,1}) where {Q<:AbstractString}
 
-    equations       = model.equations
-    shocks          = model.shocks
-    variables       = model.variables
-    parameters      = model.parameters
-    parametervalues = model.parametervalues
-
-    repackaged_equations       = copy(equations)
-    repackaged_parametervalues = copy(parametervalues)
-
-    if length(shocks) != 0
-        combined_names = [variables; parameters; shocks; ["deriv", "exp", "log"]]
-    else
-        combined_names = [variables; parameters; ["deriv", "exp", "log"]]
-    end
-
-    sorted_combined_names = combined_names[sortperm(length.(combined_names),rev = true)]
-    sorted_parameters     = parameters[sortperm(length.(parameters),rev = true)] # not needed --- parameters have already been sorted by length?
-
-    #= First we go through every parameter expression and replace exp with : and log with ;.  
-       This is to guard them during variable and parameter substitution. =#
-
-    for i in eachindex(parametervalues)
-        if occursin("exp",parametervalues[i]) == true
-            repackaged_parametervalues[i] = replace(repackaged_parametervalues[i],"exp" => ":")
-        elseif occursin("log",parametervalues[i]) == true
-            repackaged_parametervalues[i] = replace(repackaged_parametervalues[i],"log" => ";")
-        elseif occursin("deriv",parametervalues[i]) == true
-            repackaged_parametervalues[i] = replace(repackaged_parametervalues[i],"deriv" => "&")
-        end
-    end
-
-    #= Go through all parameters and deal with parameters depending on other parameters =#
+    resolved_parametervalues = String.(copy(parametervalues))
+    sorted_parameters        = parameters[sortperm(length.(parameters),rev = true)]
 
     loops = 0 # Counts the number of loops over the parameters
     while true
         count = 0 # counts whether parameter values are still being assigned
         for j in sorted_parameters
             parameter_index = findfirst(isequal(j),parameters)
-            for i in eachindex(repackaged_parametervalues)
-                if occursin(j,repackaged_parametervalues[i]) == true
-                    repackaged_parametervalues[i] = replace(repackaged_parametervalues[i],j => string("(",repackaged_parametervalues[parameter_index],")"))
+            for i in eachindex(resolved_parametervalues)
+                if contains_name(resolved_parametervalues[i],j) == true
+                    resolved_parametervalues[i] = replace_name(resolved_parametervalues[i],j,string("(",resolved_parametervalues[parameter_index],")"))
                     count += 1
                 end
             end
@@ -838,57 +920,69 @@ function repackage_equations(model::DSGEModelPrimatives)
         end
     end
 
-    #= Now we go through every equation and replace future variables, variables, and
-       shocks with a numbered element of a vector, "x".  We guard against overwriting 
-       "deriv", "exp", and "log".  We also replace parameter names 
-       with parameter values. =#
+    return resolved_parametervalues
 
-    for j in sorted_combined_names
-        if j in variables
-            variable_index = findfirst(isequal(j),variables)
-            for i in eachindex(repackaged_equations)
-                repackaged_equations[i] = replace(repackaged_equations[i],"$j(+1)" => "x[$(length(variables) + variable_index)]")
-                repackaged_equations[i] = replace(repackaged_equations[i],j => "x[$(variable_index)]")
+end
+
+"""
+Replaces the names in the model's equations: variables and future variables become numbered 
+elements of a vector, "x", parameters are replaced by their (resolved) values, and shocks 
+become elements of "x".  For the steady state (steady_state = true) leads and lags are replaced 
+with current variables and shocks are set to zero.
+
+Names are matched as whole identifiers, so names that are parts of other names, of numbers 
+(1.5e-3), or of functions (exp, log, sqrt, deriv, ...) are left alone.  Parameters are first 
+replaced by placeholders, so that names inside parameter values are never substituted.
+
+Internal function; not exposed to users.
+"""
+function substitute_names(equations::Array{Q,1},variables::Array{Q,1},shocks::Array{Q,1},parameters::Array{Q,1},parametervalues::Array{Q,1},steady_state::Bool) where {Q<:AbstractString}
+
+    nv = length(variables)
+
+    substituted_equations = String.(copy(equations))
+
+    for i in eachindex(substituted_equations)
+        eqn = substituted_equations[i]
+        for k in eachindex(parameters) # Parameters become the placeholders \u00a7k\u00a7, which are replaced by their values below
+            eqn = replace_name(eqn,parameters[k],"\u00a7$(k)\u00a7")
+        end
+        for k in eachindex(variables)
+            if steady_state == true
+                eqn = replace_name(eqn,variables[k],"x[$(k)]","(+1)")
+                eqn = replace_name(eqn,variables[k],"x[$(k)]","(-1)")
+            else
+                eqn = replace_name(eqn,variables[k],"x[$(nv + k)]","(+1)")
             end
-        elseif j in parameters
-            parameter_index = findfirst(isequal(j),parameters)
-            for i in eachindex(repackaged_equations)
-                repackaged_equations[i] = replace(repackaged_equations[i],j => string("(",j,")"))
-                repackaged_equations[i] = replace(repackaged_equations[i],j => repackaged_parametervalues[parameter_index])
-            end
-        elseif j in shocks # Okay even if there are no shocks
-            shock_index = findfirst(isequal(j),shocks)
-            for i in eachindex(repackaged_equations)
-                repackaged_equations[i] = replace(repackaged_equations[i],j => "x[$(2*length(variables) + shock_index)]")
-            end
-        elseif j == "deriv"
-            for i in eachindex(repackaged_equations)
-                repackaged_equations[i] = replace(repackaged_equations[i],j => "&")
-            end
-        elseif j == "exp"
-            for i in eachindex(repackaged_equations)
-                repackaged_equations[i] = replace(repackaged_equations[i],j => ":")
-            end
-        elseif j == "log"
-            for i in eachindex(repackaged_equations)
-                repackaged_equations[i] = replace(repackaged_equations[i],j => ";")
+            eqn = replace_name(eqn,variables[k],"x[$(k)]")
+        end
+        for k in eachindex(shocks)
+            if steady_state == true
+                eqn = replace_name(eqn,shocks[k],"0.0")
+            else
+                eqn = replace_name(eqn,shocks[k],"x[$(2*nv + k)]")
             end
         end
+        for k in eachindex(parameters)
+            eqn = replace(eqn,"\u00a7$(k)\u00a7" => string("(",parametervalues[k],")"))
+        end
+        substituted_equations[i] = eqn
     end
 
-    #= Finally, go back through every equation and restore exp, log, and deriv where necessary =#
+    return substituted_equations
 
-    for i in eachindex(repackaged_equations)
-        if occursin(":",repackaged_equations[i]) == true
-            repackaged_equations[i] = replace(repackaged_equations[i],":" => "exp")
-        end
-        if occursin(";",repackaged_equations[i]) == true
-            repackaged_equations[i] = replace(repackaged_equations[i],";" => "log")
-        end
-        if occursin("&",repackaged_equations[i]) == true
-            repackaged_equations[i] = replace(repackaged_equations[i],"&" => "deriv")
-        end
-    end
+end
+
+"""
+Repackages the model's equations, replaces parameter names with parameter values.
+
+Internal function; not exposed to users.
+"""
+function repackage_equations(model::DSGEModelPrimatives)
+
+    resolved_parametervalues = resolve_parameter_values(model.parameters,model.parametervalues)
+
+    repackaged_equations = substitute_names(model.equations,model.variables,model.shocks,model.parameters,resolved_parametervalues,false)
 
     return repackaged_equations
 
@@ -903,119 +997,17 @@ Internal function; not exposed to users.
 """
 function create_steady_state_equations(model::DSGEModelPrimatives)
 
-    equations       = model.equations
-    variables       = model.variables
-    shocks          = model.shocks
-    parameters      = model.parameters
-    parametervalues = model.parametervalues
+    resolved_parametervalues = resolve_parameter_values(model.parameters,model.parametervalues)
 
-    steady_state_equations       = copy(equations)
-    steady_state_parametervalues = copy(parametervalues)
-
-    if length(shocks) != 0
-        combined_names = [variables; parameters; shocks; ["deriv", "exp", "log"]]
-    else
-        combined_names = [variables; parameters; ["deriv", "exp", "log"]]
-    end
-
-    sorted_combined_names = combined_names[sortperm(length.(combined_names),rev = true)]
-    sorted_parameters     = parameters[sortperm(length.(parameters),rev = true)]
-
-    #= First we go through every parameter expression and replace exp with :, log with ;, and deriv with &.  
-       This is to guard them during variables and parameter substitution. =#
-
-    for i in eachindex(parametervalues)
-        if occursin("exp",parametervalues[i]) == true
-            steady_state_parametervalues[i] = replace(steady_state_parametervalues[i],"exp" => ":")
-        elseif occursin("log",parametervalues[i]) == true
-            steady_state_parametervalues[i] = replace(steady_state_parametervalues[i],"log" => ";")
-        elseif occursin("deriv",parametervalues[i]) == true
-            steady_state_parametervalues[i] = replace(steady_state_parametervalues[i],"deriv" => "&")
-        end
-    end
-
-    #= Now we take care of the fact that some model parameters may be functions of deeper
-       behavioral parameters =#
-
-    loops = 0 # Counts the number of loops over the parameters
-    while true
-        count = 0 # counts whether parameter values are still being assigned
-        for j in sorted_parameters
-            parameter_index = findfirst(isequal(j),parameters)
-            for i in eachindex(steady_state_parametervalues)
-                if occursin(j,steady_state_parametervalues[i]) == true
-                    steady_state_parametervalues[i] = replace(steady_state_parametervalues[i],j => string("(",steady_state_parametervalues[parameter_index],")"))
-                    count += 1
-                end
-            end
-        end
-        loops += 1
-        if count == 0
-            break
-        end
-        if loops > length(parameters)-1
-            error("There is a circularity in the parameter definitions.")
-        end
-    end
-
-    # Now we go through every equation and replace future variables, variables, and
-    # shocks with a numbered element of a vector, "x".  We guard against overwriting 
-    # "deriv", "exp" and "log".  We also replace parameter names with parameter values.
-
-    for j in sorted_combined_names
-        if j in variables
-            variable_index = findfirst(isequal(j),variables)
-            for i in eachindex(equations)
-                steady_state_equations[i] = replace(steady_state_equations[i],"$j(-1)" => "x[$(variable_index)]")
-                steady_state_equations[i] = replace(steady_state_equations[i],"$j(+1)" => "x[$(variable_index)]")
-                steady_state_equations[i] = replace(steady_state_equations[i],j => "x[$(variable_index)]")
-            end
-        elseif j in parameters
-            parameter_index = findfirst(isequal(j),parameters)
-            for i in eachindex(equations)
-                steady_state_equations[i] = replace(steady_state_equations[i],j => string("(",j,")"))
-                steady_state_equations[i] = replace(steady_state_equations[i],j => steady_state_parametervalues[parameter_index])
-            end
-        elseif j in shocks
-            shock_index = findfirst(isequal(j),shocks)
-            for i in eachindex(equations)
-                steady_state_equations[i] = replace(steady_state_equations[i],j => 0.0)
-            end
-        elseif j == "deriv"
-            for i in eachindex(steady_state_equations)
-                steady_state_equations[i] = replace(steady_state_equations[i],j => "&")
-            end
-        elseif j == "exp"
-            for i in eachindex(steady_state_equations)
-                steady_state_equations[i] = replace(steady_state_equations[i],j => ":")
-            end
-        elseif j == "log"
-            for i in eachindex(steady_state_equations)
-                steady_state_equations[i] = replace(steady_state_equations[i],j => ";")
-            end
-        end
-    end
-
-    #= Finally, go back through every equation and restore exp, log, and deriv where necessary =#
-
-    for i in eachindex(steady_state_equations)
-        if occursin(":",steady_state_equations[i]) == true
-            steady_state_equations[i] = replace(steady_state_equations[i],":" => "exp")
-        end
-        if occursin(";",steady_state_equations[i]) == true
-            steady_state_equations[i] = replace(steady_state_equations[i],";" => "log")
-        end
-        if occursin("&",steady_state_equations[i]) == true
-            steady_state_equations[i] = replace(steady_state_equations[i],"&" => "deriv")
-        end
-    end
+    steady_state_equations = substitute_names(model.equations,model.variables,model.shocks,model.parameters,resolved_parametervalues,true)
 
     return steady_state_equations
 
 end
 
 """
-Reexpress the model's equations such that they each equal zero.
+Reexpress the model's equations such that they each equal zero.  The split is made at the 
+equation's single "=" sign; comparison operators (==, <=, >=, !=) are not split.
 
 Internal function; not exposed to users.
 """
@@ -1024,8 +1016,14 @@ function make_equations_equal_zero(equations::Array{Q,1}) where {Q<:AbstractStri
     zeroed_equations = similar(equations)
 
     for i in eachindex(equations)
-        pair = strip.(split(equations[i],"="))
-        zeroed_equations[i] = string(pair[1]," - (",pair[2],")")
+        locations = findall(r"(?<![=<>!])=(?!=)",equations[i])
+        if length(locations) != 1
+            error("Equation $(equations[i]) must contain exactly one '=' sign; it contains $(length(locations)).")
+        end
+        loc = first(locations[1])
+        lhs = strip(equations[i][1:prevind(equations[i],loc)])
+        rhs = strip(equations[i][nextind(equations[i],loc):end])
+        zeroed_equations[i] = string(lhs," - (",rhs,")")
     end
 
     return zeroed_equations
@@ -1079,7 +1077,7 @@ function create_projection_equations(equations::Array{Q,1},model::DSGEModelPrima
     eqns_with_jumps          = Int64[]
     for i = 1:ny
         for j = 1:ne
-            if occursin("approx$i",projection_equations[j]) == true
+            if occursin(Regex("approx$(i)(?![0-9])"),projection_equations[j]) == true # approx1 must not match approx10
                 push!(jumps_to_be_approximated,i)
                 push!(eqns_with_jumps,j)
             end
@@ -1088,29 +1086,28 @@ function create_projection_equations(equations::Array{Q,1},model::DSGEModelPrima
 
     jumps_to_be_approximated = unique(jumps_to_be_approximated)
 
+    # A term deriv{v|s} is the derivative of the current-period decision rule for v (a jump, or the
+    # next-period value of a state, v(+1)) with respect to the current-period state s, evaluated at the
+    # current state.  Each distinct term is approximated once, however often and wherever it appears.
+
     eqns_with_derivs              = Int64[]
     derivs_to_be_approximated_num = Int64[]
     derivs_to_be_approximated_den = Int64[]
     for j = 1:ne
         if occursin("deriv{",projection_equations[j]) == true
             push!(eqns_with_derivs,j)
-            s = findall("{",projection_equations[j])
-            f = findall("}",projection_equations[j])
-            n_derivs = length(s)
-            for jj = n_derivs:-1:1
-                snippet = projection_equations[j][s[jj][1]:f[jj][1]]
-                snippet1,snippet2 = split(snippet,"|")
-                for i in 1:nv
-                    if occursin("x[$(i)]",snippet1) == true
-                        push!(derivs_to_be_approximated_num,i)
-                        projection_equations[j] = replace(projection_equations[j],"deriv$snippet" => "deriv$(i)")
-                    end
+            for snippet in unique([m.match for m in eachmatch(r"deriv\{[^{}]*\}",projection_equations[j])])
+                parts = split(snippet[7:end-1],"|") # snippet[7:end-1] strips "deriv{" and "}"
+                if length(parts) != 2 || occursin(r"^\s*x\[\d+\]\s*$",parts[1]) == false || occursin(r"^\s*state\[\d+\]\s*$",parts[2]) == false
+                    error("A derivative term in equation $j is not of the form deriv{v|s}, where v is a jump or the lead, v(+1), of a state, and s is a state.")
                 end
-                for i in 1:nx
-                    if occursin("state[$i]",snippet2) == true
-                        push!(derivs_to_be_approximated_den,i)
-                    end
+                num = parse(Int,match(r"\d+",parts[1]).match)
+                den = parse(Int,match(r"\d+",parts[2]).match)
+                if !any((derivs_to_be_approximated_num .== num) .& (derivs_to_be_approximated_den .== den))
+                    push!(derivs_to_be_approximated_num,num)
+                    push!(derivs_to_be_approximated_den,den)
                 end
+                projection_equations[j] = replace(projection_equations[j],snippet => "deriv$(num)_$(den)")
             end
         end
     end
@@ -1155,9 +1152,15 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
 
     # Build up the string containing the processed model information that gets saved
 
+    # The processed model is built inside a let block, so that its functions are local to it.  Were they
+    # global, processing and including a second model would redefine them, and the first model's struct
+    # would then silently use the second model's equations.
+
+    model_string = "model = let \n \n"
+
     # First, add the model's summary information
 
-    model_string = "nx = $number_states \n \n"
+    model_string = string(model_string, "nx = $number_states \n \n")
     model_string = string(model_string, "ny = $number_jumps \n \n")
     model_string = string(model_string, "ns = $number_shocks \n \n")
     model_string = string(model_string, "nv = $number_variables \n \n")
@@ -1247,7 +1250,7 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
     end
 
     for i in 1:length(derivs_to_be_approximated_num)
-       closure_cheb_string = string(closure_cheb_string, "    deriv$(derivs_to_be_approximated_num[i])  = chebyshev_derivative(scaled_weights[$weight_number],x[$number_jumps+1:end],$(derivs_to_be_approximated_den[i]),order,domain)", "\n")
+       closure_cheb_string = string(closure_cheb_string, "    deriv$(derivs_to_be_approximated_num[i])_$(derivs_to_be_approximated_den[i]) = chebyshev_derivative(scaled_weights[$weight_number],state,$(derivs_to_be_approximated_den[i]),order,domain)", "\n")
        weight_number += 1
     end
 
@@ -1274,7 +1277,7 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
     end
 
     for i in 1:length(derivs_to_be_approximated_num)
-        closure_smol_string = string(closure_smol_string, "    deriv$(derivs_to_be_approximated_num[i])  = smolyak_derivative(scaled_weights[$weight_number],x[$number_jumps+1:end],order,domain,$(derivs_to_be_approximated_den[i]))", "\n")
+        closure_smol_string = string(closure_smol_string, "    deriv$(derivs_to_be_approximated_num[i])_$(derivs_to_be_approximated_den[i]) = smolyak_derivative(scaled_weights[$weight_number],state,order,domain,$(derivs_to_be_approximated_den[i]))", "\n")
         weight_number += 1
     end
 
@@ -1301,7 +1304,7 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
     end
 
     for i in 1:length(derivs_to_be_approximated_num)
-        closure_hcross_string = string(closure_hcross_string, "    deriv$(derivs_to_be_approximated_num[i])  = hyperbolic_cross_derivative(scaled_weights[$weight_number],x[$number_jumps+1:end],order,domain,$(derivs_to_be_approximated_den[i]))", "\n")
+        closure_hcross_string = string(closure_hcross_string, "    deriv$(derivs_to_be_approximated_num[i])_$(derivs_to_be_approximated_den[i]) = hyperbolic_cross_derivative(scaled_weights[$weight_number],state,order,domain,$(derivs_to_be_approximated_den[i]))", "\n")
         weight_number += 1
     end
 
@@ -1317,13 +1320,13 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
         if number_shocks == 0  # We need to separate the function generated for the stochastic and deterministic cases
             closure_pl_string = "function closure_piecewise_equations(variables,grid,state,p) \n \n"
         else
-            closure_pl_string = "function closure_piecewise_equations(variables,grid,state,integrals,p) \n \n"
+            closure_pl_string = "function closure_piecewise_equations(variables,expected_variables,grid,state,integrals,p) \n \n"
         end
     else
         if number_shocks == 0  # We need to separate the function generated for the stochastic and deterministic cases
             closure_pl_string = "function closure_piecewise_equations(variables,grid,state) \n \n"
         else
-            closure_pl_string = "function closure_piecewise_equations(variables,grid,state,integrals) \n \n"
+            closure_pl_string = "function closure_piecewise_equations(variables,expected_variables,grid,state,integrals) \n \n"
         end
     end
 
@@ -1332,17 +1335,12 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
         if number_shocks == 0
             closure_pl_string = string(closure_pl_string, "    approx$i = piecewise_linear_evaluate(variables[$i],grid,x[$number_jumps+1:end])", "\n")
         else
-            closure_pl_string = string(closure_pl_string, "    approx$i = piecewise_linear_evaluate(variables[$i],grid,x[$number_jumps+1:end],integrals)", "\n")
+            closure_pl_string = string(closure_pl_string, "    approx$i = piecewise_linear_evaluate(expected_variables[$i],grid,x[$number_jumps+1:end],integrals)", "\n")
         end
     end
 
     for i in 1:length(derivs_to_be_approximated_num)
-        if number_shocks == 0 || derivs_to_be_approximated_num[i] <= number_jumps
-            closure_pl_string = string(closure_pl_string, "    deriv$(derivs_to_be_approximated_num[i])  = piecewise_linear_derivative(variables[$(derivs_to_be_approximated_num[i])],grid,x[$number_jumps+1:end],$(derivs_to_be_approximated_den[i]))", "\n")
-        else
-            closure_pl_string = string(closure_pl_string, "    deriv$(derivs_to_be_approximated_num[i])  = piecewise_linear_derivative(variables[$(derivs_to_be_approximated_num[i])],grid,x[$number_jumps+1:end],integrals,$(derivs_to_be_approximated_den[i]))", "\n")
-        end
-        weight_number += 1
+        closure_pl_string = string(closure_pl_string, "    deriv$(derivs_to_be_approximated_num[i])_$(derivs_to_be_approximated_den[i]) = piecewise_linear_derivative(variables[$(derivs_to_be_approximated_num[i])],grid,state,$(derivs_to_be_approximated_den[i]))", "\n")
     end
 
     closure_pl_string = string(closure_pl_string, "\n", "    #f = Array{T,1}(undef,$number_equations) \n \n")
@@ -1356,9 +1354,14 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
     model_string = string(model_string, "\n", closure_smol_string)
     model_string = string(model_string, "\n", closure_hcross_string)
     model_string = string(model_string, "\n", closure_pl_string)
-    model_string = string(model_string, "\n", "model = REModelFullDetail(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations,unassigned_parameters,solvers)")
+    model_string = string(model_string, "\n", "REModelFullDetail(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations,unassigned_parameters,solvers)")
+    model_string = string(model_string, "\n \n", "end")
 
-    model_path = replace(path, ".txt" => "_processed.txt")
+    if endswith(path, ".txt") # Only the file extension is changed, not any ".txt" elsewhere in the path
+        model_path = string(path[1:end-4], "_processed.txt")
+    else
+        model_path = string(path, "_processed.txt")
+    end
     open(model_path, "w") do io
         write(io, model_string)
     end
@@ -1435,9 +1438,9 @@ function retrieve_processed_model(fully_detailed_model)
       elseif solvers == "Projection"
         dsge_model = REModelPartialProj(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations,unassigned_parameters)
       elseif solvers == "Perturbation"
-        dsge_model = REModelPartialPert(nx,ny,ns,nv,ne,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,unassigned_parameters)
+        dsge_model = REModelPartialPert(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,unassigned_parameters)
       elseif solvers == "Linear"
-        dsge_model = REModelPartialLinear(nx,ny,ns,nv,ne,variables,nlsolve_static_equations,static_equations,dynamic_equations,unassigned_parameters)
+        dsge_model = REModelPartialLinear(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations,unassigned_parameters)
       end
     else
       if solvers == "Any"
@@ -1445,9 +1448,9 @@ function retrieve_processed_model(fully_detailed_model)
       elseif solvers == "Projection"
         dsge_model = REModelProj(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations)
       elseif solvers == "Perturbation"
-        dsge_model = REModelPert(nx,ny,ns,nv,ne,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations)
+        dsge_model = REModelPert(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations)
       elseif solvers == "Linear"
-        dsge_model = REModelLinear(nx,ny,ns,nv,ne,variables,nlsolve_static_equations,static_equations,dynamic_equations)
+        dsge_model = REModelLinear(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations)
       end
     end
 
@@ -1469,18 +1472,23 @@ new_mod = assign_parameters(model,param)
 """
 function assign_parameters(model::REModelPartialLinear,param::Array{T,1}) where {T<:Number}
 
+    if length(param) != length(model.unassigned_parameters)
+        error("$(length(param)) parameter values were supplied, but the model has $(length(model.unassigned_parameters)) unassigned parameters: $(model.unassigned_parameters).")
+    end
+
     nx = model.number_states
     ny = model.number_jumps
     ns = model.number_shocks
     nv = model.number_variables
     ne = model.number_equations
+    eqns_approx = model.eqns_approximated
     vars = model.variables
 
     nlsse(f,x) = model.nlsolve_static_function(f,x,param)
     sf(x) = model.static_function(x,param)
     df(x) = model.dynamic_function(x,param)
 
-    newmod = REModelLinear(nx,ny,ns,nv,ne,vars,nlsse,sf,df)
+    newmod = REModelLinear(nx,ny,ns,nv,ne,eqns_approx,vars,nlsse,sf,df)
 
     return newmod
 
@@ -1488,11 +1496,16 @@ end
 
 function assign_parameters(model::REModelPartialPert,param::Array{T,1}) where {T<:Number}
 
+    if length(param) != length(model.unassigned_parameters)
+        error("$(length(param)) parameter values were supplied, but the model has $(length(model.unassigned_parameters)) unassigned parameters: $(model.unassigned_parameters).")
+    end
+
     nx = model.number_states
     ny = model.number_jumps
     ns = model.number_shocks
     nv = model.number_variables
     ne = model.number_equations
+    eqns_approx = model.eqns_approximated
     vars = model.variables
 
     nlsse(f,x) = model.nlsolve_static_function(f,x,param)
@@ -1505,7 +1518,7 @@ function assign_parameters(model::REModelPartialPert,param::Array{T,1}) where {T
         ief[i] = ffie
     end
 
-    newmod = REModelPert(nx,ny,ns,nv,ne,vars,nlsse,sf,df,ief)
+    newmod = REModelPert(nx,ny,ns,nv,ne,eqns_approx,vars,nlsse,sf,df,ief)
 
     return newmod
 
@@ -1513,6 +1526,10 @@ end
 
 function assign_parameters(model::REModelPartialProj,param::Array{T,1}) where {T<:Number}
 
+    if length(param) != length(model.unassigned_parameters)
+        error("$(length(param)) parameter values were supplied, but the model has $(length(model.unassigned_parameters)) unassigned parameters: $(model.unassigned_parameters).")
+    end
+
     nx = model.number_states
     ny = model.number_jumps
     ns = model.number_shocks
@@ -1538,14 +1555,14 @@ function assign_parameters(model::REModelPartialProj,param::Array{T,1}) where {T
     cf_cheb(state,scaled_weights,order,domain) = model.closure_function_chebyshev(state,scaled_weights,order,domain,param)
     cf_smol(state,scaled_weights,order,domain) = model.closure_function_smolyak(state,scaled_weights,order,domain,param)
     cf_hcross(state,scaled_weights,order,domain) = model.closure_function_hcross(state,scaled_weights,order,domain,param)
-    cfpl_stoch(variables,grid,state,integrals) = model.closure_function_piecewise(variables,grid,state,integrals,param)
+    cfpl_stoch(variables,expected_variables,grid,state,integrals) = model.closure_function_piecewise(variables,expected_variables,grid,state,integrals,param)
     cfpl_det(variables,grid,state) = model.closure_function_piecewise(variables,grid,state,param)
 
     if ns != 0
         newmod = REModelProj(nx,ny,ns,nv,ne,jumps_approx,eqns_approx,derivs_approx_num,derivs_approx_den,eqns_derivs,vars,nlsse,sf,df,ief,cf_cheb,cf_smol,cf_hcross,cfpl_stoch)
         return newmod
     else
-        newmod = REModelProj(nx,ny,ns,nv,ne,jumps_approx,eqns_approx,derivs_approx_den,eqns_derivs,vars,nlsse,sf,df,cf_cheb,cf_smol,cf_hcross,cfpl_det)
+        newmod = REModelProj(nx,ny,ns,nv,ne,jumps_approx,eqns_approx,derivs_approx_num,derivs_approx_den,eqns_derivs,vars,nlsse,sf,df,ief,cf_cheb,cf_smol,cf_hcross,cfpl_det)
         return newmod
     end
 
@@ -1553,6 +1570,10 @@ end
 
 function assign_parameters(model::REModelPartialAny,param::Array{T,1}) where {T<:Number}
 
+    if length(param) != length(model.unassigned_parameters)
+        error("$(length(param)) parameter values were supplied, but the model has $(length(model.unassigned_parameters)) unassigned parameters: $(model.unassigned_parameters).")
+    end
+
     nx = model.number_states
     ny = model.number_jumps
     ns = model.number_shocks
@@ -1578,7 +1599,7 @@ function assign_parameters(model::REModelPartialAny,param::Array{T,1}) where {T<
     cf_cheb(state,scaled_weights,order,domain) = model.closure_function_chebyshev(state,scaled_weights,order,domain,param)
     cf_smol(state,scaled_weights,order,domain) = model.closure_function_smolyak(state,scaled_weights,order,domain,param)
     cf_hcross(state,scaled_weights,order,domain) = model.closure_function_hcross(state,scaled_weights,order,domain,param)
-    cfpl_stoch(variables,grid,state,integrals) = model.closure_function_piecewise(variables,grid,state,integrals,param)
+    cfpl_stoch(variables,expected_variables,grid,state,integrals) = model.closure_function_piecewise(variables,expected_variables,grid,state,integrals,param)
     cfpl_det(variables,grid,state) = model.closure_function_piecewise(variables,grid,state,param)
 
     if ns != 0
@@ -1593,7 +1614,7 @@ end
 
 function assign_parameters(model::M,paramdict::Dict{Q,T}) where {M<:REModelPartial,T<:Number,Q<:AbstractString}
 
-    param = zeros(length(paramdict))
+    param = zeros(promote_type(T,Float64),length(model.unassigned_parameters))
 
     for i in eachindex(model.unassigned_parameters)
         param[i] = paramdict[model.unassigned_parameters[i]]

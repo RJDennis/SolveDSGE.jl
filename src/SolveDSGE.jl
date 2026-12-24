@@ -2,6 +2,7 @@ module SolveDSGE
 
 using Random
 using LinearAlgebra
+using SparseArrays
 using ForwardDiff
 using NLsolve
 using GaussQuadrature
@@ -12,7 +13,6 @@ using HyperbolicCrossApprox
 using NLboxsolve
 using OrderedCollections
 using Distributions
-using ADTypes
 
 include("structures.jl")
 include("parser_functions.jl")
@@ -72,8 +72,6 @@ export process_model,
        ensemble_simulate,
        forecast,
        impulses,
-       approximate_density,
-       approximate_distribution,
        compare_solutions,
        state_space_eqm,
        euler_errors,

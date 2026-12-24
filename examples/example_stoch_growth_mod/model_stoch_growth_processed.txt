@@ -1,3 +1,5 @@
+model = let 
+ 
 nx = 2 
  
 ny = 2 
@@ -19,6 +21,10 @@ derivs_to_approximate_den = Int64[]
 eqns_with_derivs = Int64[] 
  
 variables = OrderedDict("z" => 1, "k" => 2, "c" => 3, "ce" => 4) 
+ 
+unassigned_parameters = String[] 
+ 
+solvers = "Any" 
  
 function nlsolve_static_equations(f::Array{T,1},x::Array{T,1}) where {T<:Number} 
  
@@ -158,11 +164,11 @@ function closure_hcross_equations(state,scaled_weights,order,domain)
  
 end 
 
-function closure_piecewise_equations(variables,grid,state,integrals) 
+function closure_piecewise_equations(variables,expected_variables,grid,state,integrals) 
  
   function piecewise_equations(f::Array{T,1},x::Array{T,1}) where {T<:Number} 
  
-    approx2 = piecewise_linear_evaluate(variables[2],grid,x[2+1:end],integrals)
+    approx2 = piecewise_linear_evaluate(expected_variables[2],grid,x[2+1:end],integrals)
 
     #f = Array{T,1}(undef,4) 
  
@@ -179,6 +185,6 @@ function closure_piecewise_equations(variables,grid,state,integrals)
  
 end 
 
-unassigned_parameters = String[] 
-
-solvers = "Any" 
+REModelFullDetail(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations,unassigned_parameters,solvers)
+ 
+end

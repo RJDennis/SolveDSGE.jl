@@ -21,10 +21,10 @@ lb = [-Inf,0.0,0.0,0.0,-Inf,0.0,0.0]
 kbar = 5.6 # Guess for aggregate capital
 dsge = assign_parameters(dsge_base,Dict("kbar"=>kbar))
 
-COBC = ChebyshevSchemeOBCStoch(ss,chebyshev_nodes,[21,21],15,[5,5],[0.4 22.0;-0.4 0.0],lb,ub,1e-8,1e-8,1000,:lm_ar)
+COBC = ChebyshevSchemeOBCStoch(ss,chebyshev_nodes,[21,21],15,[5,5],[0.6 22.0;-0.6 0.0],lb,ub,1e-8,1e-8,1000,:lm_ar)
 soln_nlb = solve_model(dsge,COBC,2)
 
-COBC = ChebyshevSchemeOBCStoch(ss,chebyshev_nodes,[31,31],15,[7,7],[0.4 22.0;-0.4 0.0],lb,ub,1e-8,1e-8,1000,:lm_ar)
+COBC = ChebyshevSchemeOBCStoch(ss,chebyshev_nodes,[31,31],15,[7,7],[0.6 22.0;-0.6 0.0],lb,ub,1e-8,1e-8,1000,:lm_ar)
 soln_nlb = solve_model(dsge,soln_nlb,COBC,2)
 
 # Now compute aggregate capital using the bisection method
