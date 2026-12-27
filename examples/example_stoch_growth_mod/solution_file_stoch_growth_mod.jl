@@ -60,7 +60,8 @@ soln_nlk = solve_model(dsge,soln_to,MM)
 soln_nll = solve_model(dsge,soln_nlf,MM)
 
 data = simulate(soln_nla,ss[1:2],100_000)
-pos_imps, neg_imps = impulses(soln_nle,50,[1],10_000)
+pos_imps = impulses(soln_nle,50,[1.0],10_000)
+neg_imps = impulses(soln_nle,50,[-1.0],10_000)
 
 ee1, ss1 = euler_errors(dsge,soln_fo,[0.15 27.0; -0.15 17.0],1_000,123456)
 ee2, ss2 = euler_errors(dsge,soln_so,[0.15 27.0; -0.15 17.0],1_000,123456)

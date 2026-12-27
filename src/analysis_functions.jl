@@ -1116,14 +1116,16 @@ end
 """
 Simulates data from a solved model, `soln`.  The simulation begins from `initial_state`
 and extends for `sim_length` time periods.  The simulated data can be constrained to a
-box specified by `lb` and `ub`.  Pruning is applied to the perturbation solutions.
+box specified by `lb` and `ub`.  Pruning is applied to the perturbation solutions.  For
+stochastic models the seed for the random number generator is set through the keyword
+argument `seed`.
 
 Signatures
 ==========
 ```
-data = simulate(soln,initial_state,sim_length,seed)
+data = simulate(soln,initial_state,sim_length,seed = seed)
 data = simulate(soln,initial_state,sim_length)
-data = simulate(soln,initial_state,lb,ub,sim_length,seed)
+data = simulate(soln,initial_state,lb,ub,sim_length,seed = seed)
 data = simulate(soln,initial_state,lb,ub,sim_length)
 ```
 """
@@ -1843,15 +1845,22 @@ end
 """
 Computes impulse responses for the shock given in `innovation_vector`, from a solution, `soln`, over time horizon: `n`.
 The initial state is either given, is provided, or integrated out, if not provided.  A Monte Carlo integration (reps) is used
-to integrate out the future shocks.  Pruning is applied to the perturbation solutions.
+to integrate out the future shocks.  Pruning is applied to the perturbation solutions.  The seed for
+the random number generator is set through the keyword argument `seed`.  For a first-order solution
+the responses depend on neither the state nor the future shocks, so `reps` can be omitted.
+
+The responses are returned in a matrix with a row for each variable (the states, followed by the jumps)
+and a column for each period.
 
 Signatures
 ==========
 ```
-resp = impulses(soln,n,innovation_vector,reps,seed)
+resp = impulses(soln,n,innovation_vector,reps,seed = seed)
 resp = impulses(soln,n,innovation_vector,reps)
-resp = impulses(soln,n,initial_state,innovation_vector,reps,seed)
+resp = impulses(soln,n,initial_state,innovation_vector,reps,seed = seed)
 resp = impulses(soln,n,initial_state,innovation_vector,reps)
+resp = impulses(soln,n,innovation_vector)
+resp = impulses(soln,n,initial_state,innovation_vector)
 ```
 """
 function impulses(soln::R,n::S,innovation_vector::Array{T,1},seed = 123456) where {R<:FirstOrderSolutionStoch,S<:Integer,T<:Real}
@@ -2396,7 +2405,7 @@ function impulses(soln::R,n::S,innovation_vector::Array{T,1},reps::S; seed = 123
         error("Each shock needs an impulse (even if it's zero).")
     end
 
-    N = ndims(soln.weights[1])
+    N = ndims(soln.variables[1])
 
     w = Array{Array{eltype(soln.domain),N},1}(undef,length(soln.variables))
     if soln.node_generator == chebyshev_nodes
@@ -2474,7 +2483,7 @@ function impulses(soln::R,n::S,initial_state::Array{T,1},innovation_vector::Arra
         error("Each shock needs an impulse (even if it's zero).")
     end
 
-    N = ndims(soln.weights[1])
+    N = ndims(soln.variables[1])
 
     w = Array{Array{eltype(soln.domain),N},1}(undef,length(soln.variables))
     if soln.node_generator == chebyshev_nodes
@@ -2922,16 +2931,217 @@ end
 ##################### Checking accuracy ####################
 
 """
-Throws an error if the model contains deriv{} terms (generalized Euler equations), whose values its
-dynamic equations cannot evaluate, so that the accuracy measures are not available for it.
+Returns the positions in a projection solution's variables (states, then jumps) of the variables
+whose derivatives the deriv{} terms take; derivs_num numbers the jumps first, then the states.
 
 Internal function; not exposed to users.
 """
-function check_no_derivs(model::REModel)
+function solution_variable_positions(derivs_num::Array{S,1},nx::S,ny::S) where {S<:Integer}
 
-    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
-        error("The model contains deriv{} terms (generalized Euler equations), which its dynamic equations cannot evaluate, so these accuracy measures are not available for it.")
+    positions = zeros(S,length(derivs_num))
+    for k in eachindex(derivs_num)
+        if derivs_num[k] <= ny # A jump
+            positions[k] = nx + derivs_num[k]
+        else                   # The lead of a state
+            positions[k] = derivs_num[k] - ny
+        end
     end
+
+    return positions
+
+end
+
+"""
+Returns a function of the state that evaluates a model's deriv{} terms using a solution's own
+derivatives, those of its decision rules (or, for the lead of a state, of its state transition)
+with respect to the states.  Perturbation solutions are differentiated exactly; projection
+solutions use the derivative functions that the projection solvers use.
+
+Internal function; not exposed to users.
+"""
+function solution_derivatives(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1}) where {R<:PerturbationSolution,S<:Integer}
+
+    (c0,c1,c2,c3) = derivative_coefficients(soln,derivs_num,derivs_den)
+
+    function create_derivatives(state::AbstractArray{T,1}) where {T<:Real}
+
+        d = derivative_polynomial(c0,c1,c2,c3,state - soln.hbar)
+
+        return d
+
+    end
+
+    return create_derivatives
+
+end
+
+function solution_derivatives(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1}) where {R<:Union{ChebyshevSolutionDet,ChebyshevSolutionStoch},S<:Integer}
+
+    nx = length(soln.nodes)
+    ny = length(soln.variables) - nx
+    nd = length(derivs_num)
+
+    T = eltype(soln.variables[1])
+
+    positions = solution_variable_positions(derivs_num,nx,ny)
+
+    w = Array{Array{T,nx},1}(undef,nd)
+    if soln.node_generator == chebyshev_nodes
+        for k = 1:nd
+            w[k] = chebyshev_weights(soln.variables[positions[k]],soln.nodes,soln.order,soln.domain)
+        end
+    elseif soln.node_generator == chebyshev_extrema
+        for k = 1:nd
+            w[k] = chebyshev_weights_extrema(soln.variables[positions[k]],soln.nodes,soln.order,soln.domain)
+        end
+    elseif soln.node_generator == chebyshev_extended
+        for k = 1:nd
+            w[k] = chebyshev_weights_extended(soln.variables[positions[k]],soln.nodes,soln.order,soln.domain)
+        end
+    end
+
+    function create_derivatives(state::AbstractArray{T,1}) where {T<:AbstractFloat}
+
+        d = zeros(nd)
+        for k = 1:nd
+            d[k] = chebyshev_derivative(w[k],state,derivs_den[k],soln.order,soln.domain)
+        end
+
+        return d
+
+    end
+
+    return create_derivatives
+
+end
+
+function solution_derivatives(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1}) where {R<:Union{SmolyakSolutionDet,SmolyakSolutionStoch},S<:Integer}
+
+    nx = size(soln.grid,2)
+    ny = length(soln.variables) - nx
+    nd = length(derivs_num)
+
+    T = eltype(soln.variables[1])
+
+    positions = solution_variable_positions(derivs_num,nx,ny)
+
+    w        = Array{Array{T,1},1}(undef,nd)
+    smol_iim = smolyak_inverse_interpolation_matrix(soln.grid,soln.multi_index,soln.domain)
+    for k = 1:nd
+        w[k] = smolyak_weights(soln.variables[positions[k]],smol_iim)
+    end
+
+    function create_derivatives(state::AbstractArray{T,1}) where {T<:AbstractFloat}
+
+        d = zeros(nd)
+        for k = 1:nd
+            d[k] = smolyak_derivative(w[k],state,soln.multi_index,soln.domain,derivs_den[k])
+        end
+
+        return d
+
+    end
+
+    return create_derivatives
+
+end
+
+function solution_derivatives(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1}) where {R<:Union{HyperbolicCrossSolutionDet,HyperbolicCrossSolutionStoch},S<:Integer}
+
+    nx = size(soln.grid,2)
+    ny = length(soln.variables) - nx
+    nd = length(derivs_num)
+
+    T = eltype(soln.variables[1])
+
+    positions = solution_variable_positions(derivs_num,nx,ny)
+
+    w          = Array{Array{T,1},1}(undef,nd)
+    hcross_iim = hyperbolic_cross_inverse_interpolation_matrix(soln.grid,soln.multi_index,soln.domain)
+    for k = 1:nd
+        w[k] = hyperbolic_cross_weights(soln.variables[positions[k]],hcross_iim)
+    end
+
+    function create_derivatives(state::AbstractArray{T,1}) where {T<:AbstractFloat}
+
+        d = zeros(nd)
+        for k = 1:nd
+            d[k] = hyperbolic_cross_derivative(w[k],state,soln.multi_index,soln.domain,derivs_den[k])
+        end
+
+        return d
+
+    end
+
+    return create_derivatives
+
+end
+
+function solution_derivatives(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1}) where {R<:Union{PiecewiseLinearSolutionDet,PiecewiseLinearSolutionStoch},S<:Integer}
+
+    nx = length(soln.nodes)
+    ny = length(soln.variables) - nx
+    nd = length(derivs_num)
+
+    positions = solution_variable_positions(derivs_num,nx,ny)
+
+    function create_derivatives(state::AbstractArray{T,1}) where {T<:AbstractFloat}
+
+        d = zeros(nd)
+        for k = 1:nd
+            d[k] = piecewise_linear_derivative(soln.variables[positions[k]],soln.nodes,state,derivs_den[k])
+        end
+
+        return d
+
+    end
+
+    return create_derivatives
+
+end
+
+"""
+Returns a function of the state that evaluates a model's deriv{} terms from a solution (see
+solution_derivatives()), whose values the dynamic equations take after the variables and shocks.
+For a model without deriv{} terms the function returns an empty vector.
+
+Internal function; not exposed to users.
+"""
+function derivative_terms(model::REModel,soln::R) where {R<:ModelSolution}
+
+    function create_no_derivatives(state::AbstractArray{T,1}) where {T<:Real}
+
+        d = zeros(T,0)
+
+        return d
+
+    end
+
+    if hasproperty(model,:derivs_approximated_num) && isempty(model.derivs_approximated_num) == false
+        terms = solution_derivatives(soln,model.derivs_approximated_num,model.derivs_approximated_den)
+    else
+        terms = create_no_derivatives
+    end
+
+    return terms
+
+end
+
+"""
+Returns the equations whose errors euler_errors() reports: those with expectations of jumps,
+together with those containing deriv{} terms.
+
+Internal function; not exposed to users.
+"""
+function accuracy_equations(model::REModel)
+
+    if hasproperty(model,:eqns_with_derivs)
+        eqns = sort(unique([model.eqns_approximated; model.eqns_with_derivs]))
+    else
+        eqns = model.eqns_approximated
+    end
+
+    return eqns
 
 end
 
@@ -2999,7 +3209,10 @@ function compare_solutions(solna::R1,solnb::R2,domain::Array{T,2},n::S,seed::S =
 end
 
 """
-Computes the Euler-equation errors associated with each approximated equation in the model.
+Computes the Euler-equation errors associated with each approximated equation in the model.  For
+a model with deriv{} terms (generalized Euler equations) the errors are also reported for the
+equations containing those terms, which are evaluated using the derivatives of the solution's own
+decision rules; the rows of the errors follow the order of the equations.
 
 The function returns the Euler errors and the states in which those errors were computed.
 
@@ -3023,17 +3236,18 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
 
     dynamics = state_space_eqm(soln)
 
-    check_no_derivs(model)
+    derivs = derivative_terms(model,soln)
+    eqns   = accuracy_equations(model)
 
-    euler_errors = zeros(length(model.eqns_approximated),npoints)
+    euler_errors = zeros(length(eqns),npoints)
 
     Random.seed!(seed)
     states = domain[2,:] .+ rand(nx,npoints) .* (domain[1,:] - domain[2,:])
 
     @views for i = 1:npoints
-        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i]); dynamics.gh(states[:,i])]
+        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i]); dynamics.gh(states[:,i]); derivs(states[:,i])]
         f .= model.dynamic_function(point)
-        euler_errors[:,i] .= f[model.eqns_approximated]
+        euler_errors[:,i] .= f[eqns]
     end
 
     return euler_errors, states
@@ -3052,17 +3266,18 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
 
     dynamics = state_space_eqm(soln)
 
-    check_no_derivs(model)
+    derivs = derivative_terms(model,soln)
+    eqns   = accuracy_equations(model)
 
-    euler_errors = zeros(length(model.eqns_approximated),npoints)
+    euler_errors = zeros(length(eqns),npoints)
 
     Random.seed!(seed)
     states = domain[2,:] .+ rand(nx,npoints) .* (domain[1,:] - domain[2,:])
 
     @views for i = 1:npoints
-        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i],shocks); dynamics.gh(states[:,i]); shocks]
+        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i],shocks); dynamics.gh(states[:,i]); shocks; derivs(states[:,i])]
         f .= model.dynamic_function(point)
-        euler_errors[:,i] .= f[model.eqns_approximated]
+        euler_errors[:,i] .= f[eqns]
     end
 
     return euler_errors, states
@@ -3081,9 +3296,10 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
 
     dynamics = state_space_eqm(soln)
 
-    check_no_derivs(model)
+    derivs = derivative_terms(model,soln)
+    eqns   = accuracy_equations(model)
 
-    euler_errors = zeros(length(model.eqns_approximated),npoints)
+    euler_errors = zeros(length(eqns),npoints)
 
     if typeof(soln) <: FirstOrderSolutionStoch
         state_vars,jump_vars = compute_variances(soln)
@@ -3098,9 +3314,9 @@ function euler_errors(model::Union{REModelLinear,REModelPert,REModelAny},soln::R
     states = domain[2,:] .+ rand(nx,npoints) .* (domain[1,:] - domain[2,:])
 
     @views for i = 1:npoints
-        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i],shocks); dynamics.gh(states[:,i]); shocks]
+        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i],shocks); dynamics.gh(states[:,i]); shocks; derivs(states[:,i])]
         f .= model.dynamic_function(point)
-        euler_errors[:,i] .= f[model.eqns_approximated]
+        euler_errors[:,i] .= f[eqns]
     end
 
     return euler_errors, states
@@ -3116,17 +3332,18 @@ function euler_errors(model::Union{REModelProj,REModelAny},soln::R,npoints::S,se
 
     dynamics = state_space_eqm(soln)
 
-    check_no_derivs(model)
+    derivs = derivative_terms(model,soln)
+    eqns   = accuracy_equations(model)
 
-    euler_errors = zeros(length(model.eqns_approximated),npoints)
+    euler_errors = zeros(length(eqns),npoints)
 
     Random.seed!(seed)
     states = soln.domain[2,:] .+ rand(nx,npoints).*(soln.domain[1,:] - soln.domain[2,:])
 
     @views for i = 1:npoints
-        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i]); dynamics.gh(states[:,i])]
+        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i]); dynamics.gh(states[:,i]); derivs(states[:,i])]
         f .= model.dynamic_function(point)
-        euler_errors[:,i] .= f[model.eqns_approximated]
+        euler_errors[:,i] .= f[eqns]
     end
 
     return euler_errors, states
@@ -3145,17 +3362,18 @@ function euler_errors(model::Union{REModelProj,REModelAny},soln::R,npoints::S,se
 
     dynamics = state_space_eqm(soln)
 
-    check_no_derivs(model)
+    derivs = derivative_terms(model,soln)
+    eqns   = accuracy_equations(model)
 
-    euler_errors = zeros(length(model.eqns_approximated),npoints)
+    euler_errors = zeros(length(eqns),npoints)
 
     Random.seed!(seed)
     states = soln.domain[2,:] .+ rand(nx,npoints).*(soln.domain[1,:] - soln.domain[2,:])
 
     @views for i = 1:npoints
-        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i],shocks); dynamics.gh(states[:,i]); shocks]
+        point = [states[:,i]; dynamics.g(states[:,i]); dynamics.h(states[:,i],shocks); dynamics.gh(states[:,i]); shocks; derivs(states[:,i])]
         f .= model.dynamic_function(point)
-        euler_errors[:,i] .= f[model.eqns_approximated]
+        euler_errors[:,i] .= f[eqns]
     end
 
     return euler_errors, states
@@ -3168,6 +3386,9 @@ Implements a simple version of the Den Haan and Marcet (1994) test of numerical 
 The implementation is based on the mean residual.
 
 Performs 1000 tests and returns the 1%, 5%, 10% test statistics and the number of degrees of freedom.
+
+The test uses the equations with expectations of jumps.  Any deriv{} terms (generalized Euler
+equations) are evaluated using the derivatives of the solution's own decision rules.
 
 Signature
 =========
@@ -3182,7 +3403,7 @@ function den_haan_marcet(model::REModel,soln::R,steady_state::Array{T,1},seed::S
     nx = model.number_states
     ns = model.number_shocks
 
-    check_no_derivs(model)
+    derivs = derivative_terms(model,soln)
 
     num_approx_eqns = length(model.eqns_approximated)
 
@@ -3205,7 +3426,7 @@ function den_haan_marcet(model::REModel,soln::R,steady_state::Array{T,1},seed::S
         weights = zeros(num_approx_eqns,num_approx_eqns)
         simulated_data .= simulate(soln,steady_state[1:nx],sim_length+1,seed = random_seed)[:,(discarded_length+1):end]
         @views for j = 1:retained_length
-            point = [simulated_data[:,j]; simulated_data[:,j+1]; shocks]
+            point = [simulated_data[:,j]; simulated_data[:,j+1]; shocks; derivs(simulated_data[1:nx,j])]
             f .= model.dynamic_function(point)
             errors  .+= f[model.eqns_approximated]
             weights .+= f[model.eqns_approximated]*f[model.eqns_approximated]'
@@ -3224,7 +3445,112 @@ end
 ###################### Functions for prior analysis ############################
 
 """
+Returns the steady state of `model` computed from the initialization `x`, or nothing if the
+computation fails or does not converge.  Newton steps from a distant initialization can leave the
+domain of the model's equations (a negative capital stock raised to a power, say), so a
+DomainError, or a non-finite value of the equations, counts as a failure.
+
+Internal function; not exposed to users.
+"""
+function draw_steady_state(model::REModel,x::Array{T,1},tol::T,maxiters::S) where {T<:Real,S<:Integer}
+
+    try
+        nlsoln = compute_steady_state(model,x,tol,maxiters)
+        if converged(nlsoln) == true && all(isfinite,nlsoln.zero) == true
+            return nlsoln.zero
+        else
+            return nothing
+        end
+    catch e
+        if typeof(e) <: Union{NLsolve.IsFiniteException,DomainError}
+            return nothing
+        else
+            rethrow(e)
+        end
+    end
+
+end
+
+"""
+Returns the solution scheme for one parameter draw in prior_analysis().  The steady state of a
+perturbation scheme is part of the solution, so it is recomputed for the draw's parameters,
+starting from the scheme's steady state and, if that fails, from the previous draw's steady
+state, `previous`.  Projection schemes, whose steady state is only an initial guess, and
+perturbation schemes for models with deriv{} terms, whose solvers compute the steady state along
+with the solution, are returned unchanged.
+
+Internal function; not exposed to users.
+"""
+function prior_analysis_scheme(model::REModel,scheme::SolutionScheme,previous::Array{T,1},tol::T,maxiters::S,draw::S) where {T<:Real,S<:Integer}
+
+    return scheme
+
+end
+
+function prior_analysis_scheme(model::REModel,scheme::PerturbationScheme,previous::Array{T,1},tol::T,maxiters::S,draw::S) where {T<:Real,S<:Integer}
+
+    if hasproperty(model,:derivs_approximated_num) && isempty(model.derivs_approximated_num) == false
+        return scheme
+    end
+
+    steady_state = draw_steady_state(model,scheme.steady_state,tol,maxiters)
+    if typeof(steady_state) <: Nothing
+        steady_state = draw_steady_state(model,previous,tol,maxiters)
+    end
+    if typeof(steady_state) <: Nothing
+        error("The steady state did not converge for parameter draw $draw.  Give the scheme a better steady state, or change steady_state_tol or steady_state_maxiters.")
+    end
+
+    new_scheme = PerturbationScheme(steady_state,scheme.cutoff,scheme.order)
+
+    return new_scheme
+
+end
+
+"""
+Returns the steady state that the next draw falls back on in prior_analysis().
+
+Internal function; not exposed to users.
+"""
+function prior_analysis_previous(scheme::SolutionScheme,previous::Array{T,1}) where {T<:Real}
+
+    return previous
+
+end
+
+function prior_analysis_previous(scheme::PerturbationScheme,previous::Array{T,1}) where {T<:Real}
+
+    return scheme.steady_state
+
+end
+
+"""
+Returns the initialization of the steady state that prior_analysis() falls back on for the first
+draw.
+
+Internal function; not exposed to users.
+"""
+function prior_analysis_initial(scheme::SolutionScheme)
+
+    return zeros(0)
+
+end
+
+function prior_analysis_initial(scheme::PerturbationScheme)
+
+    return scheme.steady_state
+
+end
+
+"""
 Prior analysis solves a model multiple times, seting model parameters either by sampling from a prior or by taking parameters from a supplied matrix.
+
+With a perturbation scheme the steady state is recomputed for each draw's parameters, starting
+from the scheme's steady state (and, if that fails, from the previous draw's steady state), with
+tolerance `steady_state_tol` and at most `steady_state_maxiters` iterations; an error is raised
+if it does not converge.  For models with deriv{} terms the perturbation solvers compute the
+steady state themselves, from the scheme's steady state.  A projection scheme is used unchanged
+for every draw: its initial guess starts the iterations, and its domain must cover the draws.
 
 Signatures
 ==========
@@ -3235,12 +3561,13 @@ solutions, params      = prior_analysis(params,model,scheme)
 solutions, param_draws = prior_analysis(prior,model,soln,scheme,Ndraws,seed)
 solutions, param_draws = prior_analysis(prior,model,soln,scheme,Ndraws)
 solutions, params      = prior_analysis(params,model,soln,scheme)
+solutions, param_draws = prior_analysis(prior,model,scheme,Ndraws,seed,steady_state_tol = tol,steady_state_maxiters = maxiters)
 ```
 
 Each row of `param_draws` (or `params`) holds the parameter values used for the corresponding
 solution, ordered as in the model's unassigned_parameters.
 """
-function prior_analysis(prior::Prior,mod::REModelPartial,scheme::SolutionScheme,Ndraws::S,seed::S = 123456) where {S <: Integer}
+function prior_analysis(prior::Prior,mod::REModelPartial,scheme::SolutionScheme,Ndraws::S,seed::S = 123456; steady_state_tol = 1e-12, steady_state_maxiters = 100) where {S <: Integer}
 
     if Ndraws < 1
         error("Ndraws must be at least 1.")
@@ -3258,8 +3585,10 @@ function prior_analysis(prior::Prior,mod::REModelPartial,scheme::SolutionScheme,
     
     param_draw        = [rand.(prior.dists)...]
     new_mod           = assign_parameters(mod,param_draw)
-    soln              = solve_model(new_mod,scheme)
+    draw_scheme       = prior_analysis_scheme(new_mod,scheme,prior_analysis_initial(scheme),float(steady_state_tol),steady_state_maxiters,1)
+    soln              = solve_model(new_mod,draw_scheme)
     param_draws[1,:] .= param_draw
+    previous          = prior_analysis_previous(draw_scheme,prior_analysis_initial(scheme))
 
     solutions    = Array{typeof(soln),1}(undef,Ndraws)
     solutions[1] = soln
@@ -3268,8 +3597,10 @@ function prior_analysis(prior::Prior,mod::REModelPartial,scheme::SolutionScheme,
 
         param_draw        = [rand.(prior.dists)...]
         new_mod           = assign_parameters(mod,param_draw)
-        solutions[i]      = solve_model(new_mod,scheme)
+        draw_scheme       = prior_analysis_scheme(new_mod,scheme,previous,float(steady_state_tol),steady_state_maxiters,i)
+        solutions[i]      = solve_model(new_mod,draw_scheme)
         param_draws[i,:] .= param_draw
+        previous          = prior_analysis_previous(draw_scheme,previous)
 
     end
 
@@ -3277,7 +3608,7 @@ function prior_analysis(prior::Prior,mod::REModelPartial,scheme::SolutionScheme,
 
 end
 
-function prior_analysis(prior::Prior,mod::REModelPartial,soln::R,scheme::SolutionScheme,Ndraws::S,seed::S = 123456) where {S <: Integer, R <: ModelSolution}
+function prior_analysis(prior::Prior,mod::REModelPartial,soln::R,scheme::SolutionScheme,Ndraws::S,seed::S = 123456; steady_state_tol = 1e-12, steady_state_maxiters = 100) where {S <: Integer, R <: ModelSolution}
 
     if Ndraws < 1
         error("Ndraws must be at least 1.")
@@ -3289,8 +3620,10 @@ function prior_analysis(prior::Prior,mod::REModelPartial,soln::R,scheme::Solutio
 
     param_draw        = [rand.(prior.dists)...]
     new_mod           = assign_parameters(mod,param_draw)
-    first_soln        = solve_model(new_mod,soln,scheme)
+    draw_scheme       = prior_analysis_scheme(new_mod,scheme,prior_analysis_initial(scheme),float(steady_state_tol),steady_state_maxiters,1)
+    first_soln        = solve_model(new_mod,soln,draw_scheme)
     param_draws[1,:] .= param_draw
+    previous          = prior_analysis_previous(draw_scheme,prior_analysis_initial(scheme))
 
     solutions    = Array{typeof(first_soln),1}(undef,Ndraws)
     solutions[1] = first_soln
@@ -3299,8 +3632,10 @@ function prior_analysis(prior::Prior,mod::REModelPartial,soln::R,scheme::Solutio
 
         param_draw        = [rand.(prior.dists)...]
         new_mod           = assign_parameters(mod,param_draw)
-        solutions[i]      = solve_model(new_mod,soln,scheme)
+        draw_scheme       = prior_analysis_scheme(new_mod,scheme,previous,float(steady_state_tol),steady_state_maxiters,i)
+        solutions[i]      = solve_model(new_mod,soln,draw_scheme)
         param_draws[i,:] .= param_draw
+        previous          = prior_analysis_previous(draw_scheme,previous)
 
     end
 
@@ -3308,7 +3643,7 @@ function prior_analysis(prior::Prior,mod::REModelPartial,soln::R,scheme::Solutio
 
 end
 
-function prior_analysis(params::Array{T,2},mod::REModelPartial,scheme::SolutionScheme) where {T <: AbstractFloat}
+function prior_analysis(params::Array{T,2},mod::REModelPartial,scheme::SolutionScheme; steady_state_tol = 1e-12, steady_state_maxiters = 100) where {T <: AbstractFloat}
 
     Ndraws = size(params,1)
 
@@ -3323,7 +3658,9 @@ function prior_analysis(params::Array{T,2},mod::REModelPartial,scheme::SolutionS
     #end
 
     new_mod           = assign_parameters(mod,params[1,:])
-    soln              = solve_model(new_mod,scheme)
+    draw_scheme       = prior_analysis_scheme(new_mod,scheme,prior_analysis_initial(scheme),float(steady_state_tol),steady_state_maxiters,1)
+    soln              = solve_model(new_mod,draw_scheme)
+    previous          = prior_analysis_previous(draw_scheme,prior_analysis_initial(scheme))
 
     solutions    = Array{typeof(soln),1}(undef,Ndraws)
     solutions[1] = soln
@@ -3331,7 +3668,9 @@ function prior_analysis(params::Array{T,2},mod::REModelPartial,scheme::SolutionS
     for i in 2:Ndraws
 
         new_mod      = assign_parameters(mod,params[i,:])
-        solutions[i] = solve_model(new_mod,scheme)
+        draw_scheme  = prior_analysis_scheme(new_mod,scheme,previous,float(steady_state_tol),steady_state_maxiters,i)
+        solutions[i] = solve_model(new_mod,draw_scheme)
+        previous     = prior_analysis_previous(draw_scheme,previous)
 
     end
 
@@ -3339,7 +3678,7 @@ function prior_analysis(params::Array{T,2},mod::REModelPartial,scheme::SolutionS
 
 end
 
-function prior_analysis(params::Array{T,2},mod::REModelPartial,soln::R,scheme::SolutionScheme) where {T <: AbstractFloat, R <: ModelSolution}
+function prior_analysis(params::Array{T,2},mod::REModelPartial,soln::R,scheme::SolutionScheme; steady_state_tol = 1e-12, steady_state_maxiters = 100) where {T <: AbstractFloat, R <: ModelSolution}
 
     Ndraws = size(params,1)
 
@@ -3347,8 +3686,10 @@ function prior_analysis(params::Array{T,2},mod::REModelPartial,soln::R,scheme::S
         error("params must have at least one row.")
     end
 
-    new_mod    = assign_parameters(mod,params[1,:])
-    first_soln = solve_model(new_mod,soln,scheme)
+    new_mod     = assign_parameters(mod,params[1,:])
+    draw_scheme = prior_analysis_scheme(new_mod,scheme,prior_analysis_initial(scheme),float(steady_state_tol),steady_state_maxiters,1)
+    first_soln  = solve_model(new_mod,soln,draw_scheme)
+    previous    = prior_analysis_previous(draw_scheme,prior_analysis_initial(scheme))
 
     solutions    = Array{typeof(first_soln),1}(undef,Ndraws)
     solutions[1] = first_soln
@@ -3356,7 +3697,9 @@ function prior_analysis(params::Array{T,2},mod::REModelPartial,soln::R,scheme::S
     for i in 2:Ndraws
 
         new_mod      = assign_parameters(mod,params[i,:])
-        solutions[i] = solve_model(new_mod,soln,scheme)
+        draw_scheme  = prior_analysis_scheme(new_mod,scheme,previous,float(steady_state_tol),steady_state_maxiters,i)
+        solutions[i] = solve_model(new_mod,soln,draw_scheme)
+        previous     = prior_analysis_previous(draw_scheme,previous)
 
     end
 

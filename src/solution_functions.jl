@@ -20,8 +20,8 @@ ss_obj = compute_steady_state(model,x,lb,ub,xtol,ftol,maxiters)
 """
 function compute_steady_state(model::REModel,x::Array{T,1},tol::T,maxiters::S,method::Symbol = :newton) where {T<:Real,S<:Integer}
 
-    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
-        error("The model contains deriv{} terms (generalized Euler equations), so its steady state cannot be computed from its static equations.  Supply an initial guess to a projection scheme instead.")
+    if hasproperty(model,:derivs_approximated_num) && isempty(model.derivs_approximated_num) == false
+        error("The model contains deriv{} terms (generalized Euler equations), so its steady state cannot be computed from its static equations alone.  Solve the model with a projection scheme, or with a perturbation scheme, whose solvers compute the steady state along with the solution.")
     end
 
     if length(x) > model.number_equations
@@ -45,8 +45,8 @@ end
 
 function compute_steady_state(model::REModel,x::Array{T,1},lb::Array{T,1},ub::Array{T,1},xtol::T,ftol::T,maxiters::S,method::Symbol = :dogleg) where {T<:Real,S<:Integer}
 
-    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
-        error("The model contains deriv{} terms (generalized Euler equations), so its steady state cannot be computed from its static equations.  Supply an initial guess to a projection scheme instead.")
+    if hasproperty(model,:derivs_approximated_num) && isempty(model.derivs_approximated_num) == false
+        error("The model contains deriv{} terms (generalized Euler equations), so its steady state cannot be computed from its static equations alone.  Solve the model with a projection scheme, or with a perturbation scheme, whose solvers compute the steady state along with the solution.")
     end
 
     if length(x) > model.number_equations
@@ -1074,6 +1074,382 @@ function solve_fourth_order_stoch(model::Union{REModelPert,REModelAny},scheme::P
 
 end
 
+"""
+Computes, from a perturbation solution, the coefficients of the polynomials that approximate a
+model's deriv{v|s} terms.  Each term is the derivative of the decision rule for v (or, when v is
+the lead of a state, of that state's transition equation) with respect to the state s, which is
+a polynomial in the deviation of the state from its steady state, dx:
+
+    deriv = c0 + c1*dx + c2*kron(dx,dx) + c3*kron(dx,dx,dx)
+
+Row k of c0, c1, c2, and c3 holds the coefficients for the k'th term.  The terms in the shocks'
+variance are evaluated at sigma = 1, so they enter the coefficients.
+
+Internal function; not exposed to users.
+"""
+function derivative_coefficients(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1}) where {R<:PerturbationSolution,S<:Integer}
+
+    nx = length(soln.hbar)
+    nd = length(derivs_num)
+
+    T = eltype(soln.hx)
+
+    c0 = zeros(T,nd)
+    c1 = zeros(T,nd,nx)
+    c2 = zeros(T,nd,nx^2)
+    c3 = zeros(T,nd,nx^3)
+
+    # Stacking the jumps' decision rules above the states' transition equations puts the rows in the
+    # order in which derivs_num numbers them
+
+    p1 = [soln.gx; soln.hx]
+    for k = 1:nd
+        c0[k] = p1[derivs_num[k],derivs_den[k]]
+    end
+
+    if hasproperty(soln,:gxx) # From (1/2)*gxx*kron(dx,dx)
+        p2 = [soln.gxx; soln.hxx]
+        for k = 1:nd
+            r = derivs_num[k]
+            s = derivs_den[k]
+            for i = 1:nx
+                c1[k,i] = (1/2)*(p2[r,(s-1)*nx+i] + p2[r,(i-1)*nx+s])
+            end
+        end
+    end
+
+    if hasproperty(soln,:gxxx) # From (1/6)*gxxx*kron(dx,dx,dx)
+        p3 = [soln.gxxx; soln.hxxx]
+        for k = 1:nd
+            r = derivs_num[k]
+            s = derivs_den[k]
+            for i = 1:nx
+                for j = 1:nx
+                    c2[k,(i-1)*nx+j] = (1/6)*(p3[r,(s-1)*nx^2+(i-1)*nx+j] + p3[r,(i-1)*nx^2+(s-1)*nx+j] + p3[r,(i-1)*nx^2+(j-1)*nx+s])
+                end
+            end
+        end
+    end
+
+    if hasproperty(soln,:gxxxx) # From (1/24)*gxxxx*kron(dx,dx,dx,dx)
+        p4 = [soln.gxxxx; soln.hxxxx]
+        for k = 1:nd
+            r = derivs_num[k]
+            s = derivs_den[k]
+            for i = 1:nx
+                for j = 1:nx
+                    for l = 1:nx
+                        c3[k,(i-1)*nx^2+(j-1)*nx+l] = (1/24)*(p4[r,(s-1)*nx^3+(i-1)*nx^2+(j-1)*nx+l] + p4[r,(i-1)*nx^3+(s-1)*nx^2+(j-1)*nx+l]
+                                                    + p4[r,(i-1)*nx^3+(j-1)*nx^2+(s-1)*nx+l] + p4[r,(i-1)*nx^3+(j-1)*nx^2+(l-1)*nx+s])
+                    end
+                end
+            end
+        end
+    end
+
+    if hasproperty(soln,:gssx) # From (3/6)*gssx*dx
+        p5 = [soln.gssx; soln.hssx]
+        for k = 1:nd
+            c0[k] += (1/2)*p5[derivs_num[k],derivs_den[k]]
+        end
+    end
+
+    if hasproperty(soln,:gssxx) # From (6/24)*gssxx*kron(dx,dx)
+        p6 = [soln.gssxx; soln.hssxx]
+        for k = 1:nd
+            r = derivs_num[k]
+            s = derivs_den[k]
+            for i = 1:nx
+                c1[k,i] += (1/4)*(p6[r,(s-1)*nx+i] + p6[r,(i-1)*nx+s])
+            end
+        end
+    end
+
+    return c0, c1, c2, c3
+
+end
+
+"""
+Evaluates the polynomials that approximate a model's deriv{} terms at the deviation of the state
+from its steady state, dx.  See derivative_coefficients().
+
+Internal function; not exposed to users.
+"""
+function derivative_polynomial(c0::Array{T,1},c1::Array{T,2},c2::Array{T,2},c3::Array{T,2},dx::AbstractArray{R,1}) where {T<:Real,R<:Real}
+
+    d = c0 + c1*dx + c2*kron(dx,dx) + c3*kron(dx,kron(dx,dx))
+
+    return d
+
+end
+
+"""
+Returns a version of a model containing deriv{} terms in which each term is replaced by a
+polynomial in the state with coefficients c0, c1, c2, and c3, centred at xbar, the states'
+steady state.  The model returned contains no deriv{} terms, so the steady-state and
+perturbation solvers can be applied to it.
+
+Internal function; not exposed to users.
+"""
+function gee_model(model::Union{REModelPert,REModelAny},c0::Array{T,1},c1::Array{T,2},c2::Array{T,2},c3::Array{T,2},xbar::Array{T,1}) where {T<:Real}
+
+    nx = model.number_states
+    ny = model.number_jumps
+    ns = model.number_shocks
+    nv = model.number_variables
+    ne = model.number_equations
+    eqns_approx = model.eqns_approximated
+    vars = model.variables
+
+    # In the static equations each deriv{} term takes its steady-state value, c0
+
+    nlsse(f,x) = model.nlsolve_static_function(f,[x;c0])
+    sf(x) = model.static_function([x;c0])
+    df(x) = model.dynamic_function([x;derivative_polynomial(c0,c1,c2,c3,x[1:nx]-xbar)])
+
+    ief = Array{Function}(undef,ne)
+    for i = 1:ne
+        ffie(x) = model.each_eqn_function[i]([x;derivative_polynomial(c0,c1,c2,c3,x[1:nx]-xbar)])
+        ief[i] = ffie
+    end
+
+    newmod = REModelPert(nx,ny,ns,nv,ne,eqns_approx,Int64[],Int64[],Int64[],vars,nlsse,sf,df,ief)
+
+    return newmod
+
+end
+
+"""
+Returns the solution of a lower order, `order`, formed from the lower-order terms of a
+perturbation solution.  A fourth-order solution assumes that the shocks have no skewness, so the
+third-order solution formed from it has none.
+
+Internal function; not exposed to users.
+"""
+function lower_order_solution(soln::R,order::Q) where {R<:PerturbationSolution,Q<:AbstractString}
+
+    if order == "first"
+        if typeof(soln) <: PerturbationSolutionDet
+            new_soln = FirstOrderSolutionDet(soln.hbar,soln.hx,soln.gbar,soln.gx,soln.grc,soln.soln_type)
+        else
+            new_soln = FirstOrderSolutionStoch(soln.hbar,soln.hx,soln.k,soln.gbar,soln.gx,soln.sigma,soln.grc,soln.soln_type)
+        end
+    elseif order == "second"
+        if typeof(soln) <: PerturbationSolutionDet
+            new_soln = SecondOrderSolutionDet(soln.hbar,soln.hx,soln.hxx,soln.gbar,soln.gx,soln.gxx,soln.grc,soln.soln_type)
+        else
+            new_soln = SecondOrderSolutionStoch(soln.hbar,soln.hx,soln.hss,soln.hxx,soln.k,soln.gbar,soln.gx,soln.gss,soln.gxx,soln.sigma,soln.grc,soln.soln_type)
+        end
+    elseif order == "third"
+        if typeof(soln) <: PerturbationSolutionDet
+            new_soln = ThirdOrderSolutionDet(soln.hbar,soln.hx,soln.hxx,soln.hxxx,soln.gbar,soln.gx,soln.gxx,soln.gxxx,soln.grc,soln.soln_type)
+        else
+            nx = length(soln.hbar)
+            ny = length(soln.gbar)
+            ns = size(soln.sigma,1)
+            new_soln = ThirdOrderSolutionStoch(soln.hbar,soln.hx,soln.hss,soln.hxx,zeros(nx),soln.hssx,soln.hxxx,soln.k,soln.gbar,soln.gx,soln.gss,soln.gxx,zeros(ny),soln.gssx,soln.gxxx,soln.sigma,zeros(ns,ns^2),soln.grc,soln.soln_type)
+        end
+    else
+        error("The order must be first, second, or third.")
+    end
+
+    return new_soln
+
+end
+
+"""
+Computes, from a projection solution, the values of a model's deriv{} terms at the state x and
+their slopes there, c0 and c1 as in derivative_coefficients(), to initialize the perturbation
+solution.  The derivatives are central differences of the solution's decision rules and state
+transition.
+
+Internal function; not exposed to users.
+"""
+function projection_derivative_coefficients(soln::R,derivs_num::Array{S,1},derivs_den::Array{S,1},x::Array{T,1}) where {R<:ProjectionSolution,S<:Integer,T<:Real}
+
+    nx = length(x)
+    nd = length(derivs_num)
+
+    dr = decision_rule(soln)
+    st = state_transition(soln)
+
+    # The jumps followed by the next-period states, the order in which derivs_num numbers them
+
+    function rules(z::AbstractArray{T,1}) where {T<:AbstractFloat}
+
+        if typeof(soln) <: ProjectionSolutionStoch
+            v = [dr(z); st(z,zeros(size(soln.k,2)))]
+        else
+            v = [dr(z); st(z)]
+        end
+
+        return v
+
+    end
+
+    h = 1e-4*max.(1.0,abs.(x)) # Step sizes for the differences
+
+    c0 = zeros(T,nd)
+    c1 = zeros(T,nd,nx)
+    for k = 1:nd
+        s  = derivs_den[k]
+        es = zeros(T,nx)
+        es[s] = h[s]
+        c0[k] = (rules(x+es)[derivs_num[k]] - rules(x-es)[derivs_num[k]])/(2*h[s])
+        for i = 1:nx
+            ei = zeros(T,nx)
+            ei[i] = h[i]
+            c1[k,i] = (rules(x+es+ei)[derivs_num[k]] - rules(x+es-ei)[derivs_num[k]] - rules(x-es+ei)[derivs_num[k]] + rules(x-es-ei)[derivs_num[k]])/(4*h[s]*h[i])
+        end
+    end
+
+    return c0, c1
+
+end
+
+"""
+Computes a steady state of a model containing deriv{} terms together with the steady-state values
+of those terms, c0 as in derivative_coefficients(), to initialize the perturbation solution when
+no solution is supplied.  The static equations are solved for the variables and the deriv{} terms
+jointly, by Gauss-Newton steps beginning from the initialization of the steady state,
+`steady_state`, and from zero for the deriv{} terms.  There are more unknowns than equations, so
+each step is the smallest that solves the linearized equations, and the solution found is one
+close to the initialization.  Returns the steady state and c0.
+
+Internal function; not exposed to users.
+"""
+function initial_derivative_values(model::Union{REModelPert,REModelAny},steady_state::Array{T,1},tol::T,maxiters::S) where {T<:Real,S<:Integer}
+
+    nv = model.number_variables
+    nd = length(model.derivs_approximated_num)
+
+    if length(steady_state) != nv
+        error("The steady state must have $nv elements.")
+    end
+
+    function static_residuals(z::Array{R,1}) where {R<:Real} # z holds the variables and the deriv{} terms
+
+        f = model.static_function(z)
+
+        return f
+
+    end
+
+    z = [steady_state; zeros(T,nd)]
+
+    iters = 0
+    len = Inf
+    while len > tol && iters < maxiters
+
+        f    = static_residuals(z)
+        J    = ForwardDiff.jacobian(static_residuals,z)
+        if all(isfinite,f) == false || all(isfinite,J) == false
+            error("The static equations cannot be evaluated at $(z[1:nv]) while the steady state is computed.  Check the initialization of the steady state, whose elements are ordered as the variables are in the model: $(collect(keys(model.variables))).")
+        end
+        step = pinv(J)*f
+
+        len = maximum(abs,step)
+        z   = z - step
+
+        iters += 1
+
+    end
+
+    new_steady_state = z[1:nv]
+    c0               = z[nv+1:end]
+
+    return new_steady_state, c0
+
+end
+
+"""
+Solves a model containing deriv{} terms (generalized Euler equations) using perturbation.  Each
+deriv{} term is replaced by a polynomial in the state, centred at the steady state, whose
+coefficients are held fixed while the model is solved by the perturbation solvers.  The
+coefficients are then updated from the derivatives of the solution and the process is repeated
+until they converge.  On each pass the steady state is recomputed, with each deriv{} term set to
+its value there.
+
+The derivative of a solution of order n is a polynomial of degree n-1, one degree short of what
+the solution of order n requires, so the model is solved one order higher than requested and the
+solution is returned at the requested order.  The orders are solved in turn, beginning from
+second, each starting from the coefficients obtained at the order before.
+
+The scheme's steady state initializes the steady state, and c0, c1, c2, and c3 initialize the
+coefficients of the deriv{} terms' polynomials (see derivative_coefficients()).  Convergence
+requires every coefficient to change by less than tol; damping is the weight placed on the
+previous coefficients when they are updated.
+
+Internal function; not exposed to users.
+"""
+function solve_gee_perturbation(model::Union{REModelPert,REModelAny},scheme::PerturbationScheme,c0::Array{T,1},c1::Array{T,2},c2::Array{T,2},c3::Array{T,2},tol::T,maxiters::S,damping::T) where {T<:Real,S<:Integer}
+
+    nx = model.number_states
+    nv = model.number_variables
+
+    if scheme.order == "first"
+        orders = ["second"]
+    elseif scheme.order == "second"
+        orders = ["second", "third"]
+    elseif scheme.order == "third"
+        orders = ["second", "third", "fourth"]
+    else
+        error("For models with deriv{} terms the highest order available is third, because the model is solved one order higher than requested.")
+    end
+
+    if damping < 0.0 || damping >= 1.0
+        error("The damping parameter must be at least 0 and less than 1.")
+    end
+
+    if length(scheme.steady_state) != nv
+        error("The steady state must have $nv elements.")
+    end
+
+    steady_state = copy(scheme.steady_state)
+
+    soln = nothing
+    for order in orders
+
+        iters = 0
+        len = Inf
+        while len > tol && iters < maxiters
+
+            # Recompute the steady state, with each deriv{} term set to its steady-state value
+
+            nlsoln = compute_steady_state(gee_model(model,c0,c1,c2,c3,steady_state[1:nx]),steady_state,tol,maxiters)
+            if converged(nlsoln) == false
+                error("The steady state could not be computed.  Try a different initialization, or initialize the deriv{} terms from an existing solution with solve_model(model,soln,scheme).")
+            end
+            steady_state = nlsoln.zero
+
+            # Solve the model with the deriv{} terms' polynomials held fixed, then update their coefficients
+
+            soln = solve_model(gee_model(model,c0,c1,c2,c3,steady_state[1:nx]),PerturbationScheme(steady_state,scheme.cutoff,order))
+            (new_c0,new_c1,new_c2,new_c3) = derivative_coefficients(soln,model.derivs_approximated_num,model.derivs_approximated_den)
+
+            len = maximum(abs,[new_c0-c0; vec(new_c1-c1); vec(new_c2-c2); vec(new_c3-c3)])
+
+            c0 = damping*c0 + (1-damping)*new_c0
+            c1 = damping*c1 + (1-damping)*new_c1
+            c2 = damping*c2 + (1-damping)*new_c2
+            c3 = damping*c3 + (1-damping)*new_c3
+
+            iters += 1
+
+        end
+
+        if len > tol
+            println("Warning: The deriv{} terms did not converge in the $order-order solution; the largest change in a coefficient was $len.")
+        end
+
+    end
+
+    soln = lower_order_solution(soln,scheme.order)
+
+    return soln
+
+end
+
 function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{ChebyshevSchemeDet,ChebyshevSchemeOBCDet})
 
     nx = model.number_states
@@ -1126,7 +1502,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -1243,7 +1619,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -1371,8 +1747,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -1504,8 +1880,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -1650,7 +2026,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -1786,7 +2162,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -1946,8 +2322,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -2115,8 +2491,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,length(ord)}[zeros(ord.+1) for _ in 1:length(variables_approximated)]
 
     new_variables = [zeros(Tuple(length.(grid))) for _ in 1:nv]
 
@@ -2227,7 +2603,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights  = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights  = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -2318,7 +2694,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights  = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights  = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -2424,8 +2800,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -2535,8 +2911,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -2646,7 +3022,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights  = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights  = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -2752,7 +3128,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -2888,8 +3264,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -3031,8 +3407,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     smol_iim = smolyak_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4058,7 +4434,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4150,7 +4526,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4257,8 +4633,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4369,8 +4745,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4481,7 +4857,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4589,7 +4965,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4726,8 +5102,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4870,8 +5246,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     variables_approximated = [jumps_approximated;derivs_approximated_num]
 
-    weights = [zeros(N) for _ in 1:length(variables_approximated)]
-    scaled_weights = [zeros(N) for _ in 1:length(variables_approximated)]
+    weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
+    scaled_weights = Array{Float64,1}[zeros(N) for _ in 1:length(variables_approximated)]
     hcross_iim = hyperbolic_cross_inverse_interpolation_matrix_threaded(grid,multi_ind,domain)
 
     new_variables = [zeros(N) for _ in 1:nv]
@@ -4932,17 +5308,33 @@ end
 """
 Solves a model using the given solution scheme and employing any provided initial solution.
 
+A model containing deriv{} terms (generalized Euler equations) is solved with a perturbation
+scheme by iterating on polynomial approximations of those terms, with tol, maxiters, and damping
+(by default 1e-8, 1000, and 0.5) controlling the iterations; first, second, and third order
+solutions are available.  The scheme's steady state then initializes the steady state.  The
+deriv{} terms begin, when a solution is supplied, at that solution's derivatives: those of a
+perturbation solution exactly, and the values and slopes of a projection solution by central
+differences.  Otherwise they begin with zero slopes and with steady-state values computed from the
+static equations, jointly with a steady state close to the scheme's steady state.  If this fails
+(if the model has no stable solution when the deriv{} terms' slopes are zero, say), supply a
+solution, such as a projection solution.
+
 Signature
 =========
 ```
 soln = solve_model(model,scheme)
+soln = solve_model(model,scheme,tol,maxiters)
+soln = solve_model(model,scheme,tol,maxiters,damping)
 soln = solve_model(model,initial_soln,scheme)
+soln = solve_model(model,initial_soln,scheme,tol,maxiters)
+soln = solve_model(model,initial_soln,scheme,tol,maxiters,damping)
 ```
 """
 function solve_model(model::Union{REModelLinear,REModelPert,REModelAny},scheme::PerturbationScheme)
 
-    if hasproperty(model,:derivs_approximated_num) && !isempty(model.derivs_approximated_num)
-        error("The model contains deriv{} terms (generalized Euler equations), which the perturbation solvers cannot handle.  Use a projection scheme.")
+    if hasproperty(model,:derivs_approximated_num) && isempty(model.derivs_approximated_num) == false
+        soln = solve_model(model,scheme,1e-8,1000,0.5)
+        return soln
     end
 
     if scheme.order != "first" && model.number_shocks != 0 && hasproperty(model,:each_eqn_function)
@@ -4964,6 +5356,64 @@ function solve_model(model::Union{REModelLinear,REModelPert,REModelAny},scheme::
     else
         error("The chosen order has not been implemented or the solution scheme conflicts with the solvers specified in the model file.")
     end
+
+end
+
+function solve_model(model::Union{REModelPert,REModelAny},scheme::PerturbationScheme,tol::T,maxiters::S,damping::T = 0.5) where {T<:Real,S<:Integer}
+
+    if isempty(model.derivs_approximated_num)
+        error("tol, maxiters, and damping apply only to models with deriv{} terms (generalized Euler equations).")
+    end
+
+    nx = model.number_states
+    nd = length(model.derivs_approximated_num)
+
+    # The deriv{} terms begin with zero slopes and with steady-state values computed, together with
+    # the steady state that they initialize, from the initialization of the steady state
+
+    (steady_state,c0) = initial_derivative_values(model,scheme.steady_state,tol,maxiters)
+    c1 = zeros(T,nd,nx)
+    c2 = zeros(T,nd,nx^2)
+    c3 = zeros(T,nd,nx^3)
+
+    new_scheme = PerturbationScheme(steady_state,scheme.cutoff,scheme.order)
+
+    soln = solve_gee_perturbation(model,new_scheme,c0,c1,c2,c3,tol,maxiters,damping)
+
+    return soln
+
+end
+
+function solve_model(model::Union{REModelPert,REModelAny},soln::ModelSolution,scheme::PerturbationScheme,tol::T = 1e-8,maxiters::S = 1000,damping::T = 0.5) where {T<:Real,S<:Integer}
+
+    if isempty(model.derivs_approximated_num)
+        error("An existing solution initializes a perturbation solution only for models with deriv{} terms (generalized Euler equations).")
+    end
+
+    nx = model.number_states
+    nv = model.number_variables
+    nd = length(model.derivs_approximated_num)
+
+    if length(scheme.steady_state) != nv
+        error("The steady state must have $nv elements.")
+    end
+
+    # The deriv{} terms begin at the supplied solution's derivatives
+
+    if typeof(soln) <: PerturbationSolution
+        if length(soln.hbar) != nx
+            error("The solution supplied has $(length(soln.hbar)) states, but the model has $nx.")
+        end
+        (c0,c1,c2,c3) = derivative_coefficients(soln,model.derivs_approximated_num,model.derivs_approximated_den)
+    else
+        (c0,c1) = projection_derivative_coefficients(soln,model.derivs_approximated_num,model.derivs_approximated_den,scheme.steady_state[1:nx])
+        c2 = zeros(T,nd,nx^2)
+        c3 = zeros(T,nd,nx^3)
+    end
+
+    new_soln = solve_gee_perturbation(model,scheme,c0,c1,c2,c3,tol,maxiters,damping)
+
+    return new_soln
 
 end
 

@@ -258,9 +258,10 @@ Internal function; not exposed to users.
 """
 function get_variables(model_array::Array{Q,1},term::Q) where {Q<:AbstractString}
 
-    # Deterministic models may omit the shocks: block altogether
+    # Deterministic models may omit the shocks: block altogether, and models without jumps the
+    # jumps: block
 
-    if term == "shocks:" && !any(y -> contains(y,term),model_array)
+    if term in ("shocks:","jumps:") && !any(y -> contains(y,term),model_array)
         return String[]
     end
 
@@ -268,7 +269,7 @@ function get_variables(model_array::Array{Q,1},term::Q) where {Q<:AbstractString
     model_block_ends   = find_end(model_array,model_block_begins) - 1 # Ends the line before 'end' is located
 
     if model_block_begins > model_block_ends
-        if term in ("shocks:","states:")
+        if term in ("shocks:","states:","jumps:")
             return String[]
         else
             error("The model file contains no $(term[1:end-1]).")
@@ -293,7 +294,7 @@ function get_variables(model_array::Array{Q,1},term::Q) where {Q<:AbstractString
     # Check to ensure that variables contains non-empty string elements
 
     if isempty(variables)
-        if term in ("shocks:", "states:")
+        if term in ("shocks:", "states:", "jumps:")
             return String[]
         else
             error("The model file contains no $(term[1:end-1]).")
@@ -1119,6 +1120,42 @@ function create_projection_equations(equations::Array{Q,1},model::DSGEModelPrima
 end
 
 """
+Replaces each deriv{v|s} term in the model's dynamic equations (steady_state = false) or static
+equations (steady_state = true) with an element of "x" placed after the variables, and after the
+shocks in the dynamic equations, so that the equations can be evaluated once values for the
+terms are supplied.  The k'th such element holds the k'th term recorded by
+create_projection_equations().
+
+Internal function; not exposed to users.
+"""
+function substitute_derivs(equations::Array{Q,1},derivs_num::Array{S,1},derivs_den::Array{S,1},nx::S,nv::S,ns::S,steady_state::Bool) where {Q<:AbstractString,S<:Integer}
+
+    substituted_equations = String.(copy(equations))
+
+    for i in eachindex(substituted_equations)
+        for snippet in unique([m.match for m in eachmatch(r"deriv\{[^{}]*\}",substituted_equations[i])])
+            parts = split(snippet[7:end-1],"|") # snippet[7:end-1] strips "deriv{" and "}"
+            a   = parse(Int,match(r"\d+",parts[1]).match)
+            den = parse(Int,match(r"\d+",parts[2]).match)
+            if steady_state == true && a <= nx # In the static equations a state's lead, v(+1), has become v
+                num = nv - nx + a
+            else
+                num = a - nx
+            end
+            k = findfirst((derivs_num .== num) .& (derivs_den .== den))
+            if steady_state == true
+                substituted_equations[i] = replace(substituted_equations[i],snippet => "x[$(nv + k)]")
+            else
+                substituted_equations[i] = replace(substituted_equations[i],snippet => "x[$(2*nv + ns + k)]")
+            end
+        end
+    end
+
+    return substituted_equations
+
+end
+
+"""
 Creates and saves the file for the processed model.
 
 Internal funtion; not exposed to users.
@@ -1133,6 +1170,10 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
     repackaged_equations = repackage_equations(model)
 
     nonlinear_equations, jumps_to_be_approximated, eqns_with_jumps, derivs_to_be_approximated_num, derivs_to_be_approximated_den, eqns_with_derivs = create_projection_equations(repackaged_equations, model)
+
+    if model.solvers == "Linear" && length(derivs_to_be_approximated_num) != 0
+        error("The model contains deriv{} terms (generalized Euler equations), which the linear solvers cannot handle.  Specify Perturbation, Projection, or Any as the solvers.")
+    end
     
     projection_equations = make_equations_equal_zero(nonlinear_equations)
 
@@ -1145,6 +1186,12 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
     number_shocks = length(model.shocks)
     number_variables = length(model.variables)
     number_equations = length(model.equations)
+
+    # Each deriv{} term becomes an element of x, placed after the variables (and the shocks), so that
+    # the perturbation solvers can supply its value
+
+    static_equations  = substitute_derivs(static_equations,derivs_to_be_approximated_num,derivs_to_be_approximated_den,number_states,number_variables,number_shocks,true)
+    dynamic_equations = substitute_derivs(dynamic_equations,derivs_to_be_approximated_num,derivs_to_be_approximated_den,number_states,number_variables,number_shocks,false)
 
     variables = OrderedDict(model.variables[i] => i for i = 1:number_variables)
 
@@ -1184,7 +1231,11 @@ function create_processed_model_file(model::DSGEModelPrimatives, path::Q) where 
         nlsolve_static_string = "function nlsolve_static_equations(f::Array{T,1},x::Array{T,1}) where {T<:Number} \n \n"
         static_string = "function static_equations(x::Array{T,1}) where {T<:Number} \n \n"
     end
-    static_string = string(static_string, "  f = Array{T,1}(undef,length(x)) \n \n")
+    if length(derivs_to_be_approximated_num) != 0 # x also holds the values of the deriv{} terms
+        static_string = string(static_string, "  f = Array{T,1}(undef,$number_equations) \n \n")
+    else
+        static_string = string(static_string, "  f = Array{T,1}(undef,length(x)) \n \n")
+    end
     for i in eachindex(static_equations)
         nlsolve_static_string = string(nlsolve_static_string, "  f[$i] = ", static_equations[i], "\n")
         static_string = string(static_string, "  f[$i] = ", static_equations[i], "\n")
@@ -1438,7 +1489,7 @@ function retrieve_processed_model(fully_detailed_model)
       elseif solvers == "Projection"
         dsge_model = REModelPartialProj(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations,unassigned_parameters)
       elseif solvers == "Perturbation"
-        dsge_model = REModelPartialPert(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,unassigned_parameters)
+        dsge_model = REModelPartialPert(nx,ny,ns,nv,ne,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,unassigned_parameters)
       elseif solvers == "Linear"
         dsge_model = REModelPartialLinear(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations,unassigned_parameters)
       end
@@ -1448,7 +1499,7 @@ function retrieve_processed_model(fully_detailed_model)
       elseif solvers == "Projection"
         dsge_model = REModelProj(nx,ny,ns,nv,ne,jumps_to_approximate,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations,closure_chebyshev_equations,closure_smolyak_equations,closure_hcross_equations,closure_piecewise_equations)
       elseif solvers == "Perturbation"
-        dsge_model = REModelPert(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations)
+        dsge_model = REModelPert(nx,ny,ns,nv,ne,eqns_to_approximate,derivs_to_approximate_num,derivs_to_approximate_den,eqns_with_derivs,variables,nlsolve_static_equations,static_equations,dynamic_equations,individual_equations)
       elseif solvers == "Linear"
         dsge_model = REModelLinear(nx,ny,ns,nv,ne,eqns_to_approximate,variables,nlsolve_static_equations,static_equations,dynamic_equations)
       end
@@ -1507,6 +1558,9 @@ function assign_parameters(model::REModelPartialPert,param::Array{T,1}) where {T
     ne = model.number_equations
     eqns_approx = model.eqns_approximated
     vars = model.variables
+    derivs_approx_num = model.derivs_approximated_num
+    derivs_approx_den = model.derivs_approximated_den
+    eqns_derivs = model.eqns_with_derivs
 
     nlsse(f,x) = model.nlsolve_static_function(f,x,param)
     sf(x) = model.static_function(x,param)
@@ -1518,7 +1572,7 @@ function assign_parameters(model::REModelPartialPert,param::Array{T,1}) where {T
         ief[i] = ffie
     end
 
-    newmod = REModelPert(nx,ny,ns,nv,ne,eqns_approx,vars,nlsse,sf,df,ief)
+    newmod = REModelPert(nx,ny,ns,nv,ne,eqns_approx,derivs_approx_num,derivs_approx_den,eqns_derivs,vars,nlsse,sf,df,ief)
 
     return newmod
 

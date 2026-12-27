@@ -26,6 +26,10 @@ function tracem(x::Array{T,2}) where {T<:Real}
 
     (n1,n2) = size(x)
 
+    if n1 == 0 # No blocks to trace (as for the jumps of a model without jumps)
+        return zeros(T,0,1)
+    end
+
     if n1 == n2 # Matrix is square
 
         y = reshape([tr(x)],1,1)

@@ -26,6 +26,8 @@ Perturbation methods
 
 SolveDSGE allows rational expectations equilibria to be computed using first-, second-, third- and fourth-order perturbation methods.
 
+The perturbation methods can also be applied to models whose equations contain the derivatives of decision rules, written deriv{v|s} in the model file, such as the generalized Euler equations that characterize time-consistent policy.  These models can be solved to third order, with the derivative terms initialized either from the steady state or from an existing (perturbation or projection) solution.
+
 Projection methods
 ------------------
 
@@ -154,7 +156,7 @@ Further information
 -------------------
 Examples of how to use SolveDSGE to solve a model are contained in the examples folder.  At the moment there are four examples: a deterministic model, a stochastic growth model, a New Keynesian sticky price model with the zero lower bound, and a heterogeneous agents model.  The example models are intended to be familiar, easy to follow, and easy to replicate.
 
-Although it no-doubt requires much improvement, there is a User Guide that describes in detail the steps that should be taken to solve a model, and documents the relevant functions, solution schemes, and solution structures.  How to simulate data from a solved model, compute impulse response functions, and approximate PDFs and CDFs is also described.
+Although it no-doubt requires much improvement, there is a User Guide that describes in detail the steps that should be taken to solve a model, and documents the relevant functions, solution schemes, and solution structures.
 
 References
 ----------

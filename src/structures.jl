@@ -112,6 +112,9 @@ struct REModelPert{S<:Integer,Q<:AbstractString} <: REModel
     number_variables::S
     number_equations::S
     eqns_approximated::Array{S,1}
+    derivs_approximated_num::Array{S,1}
+    derivs_approximated_den::Array{S,1}
+    eqns_with_derivs::Array{S,1}
     variables::OrderedDict{Q,S}
     nlsolve_static_function::Function
     static_function::Function
@@ -237,6 +240,9 @@ struct REModelPartialPert{S<:Integer,Q<:AbstractString} <: REModelPartial
     number_variables::S
     number_equations::S
     eqns_approximated::Array{S,1}
+    derivs_approximated_num::Array{S,1}
+    derivs_approximated_den::Array{S,1}
+    eqns_with_derivs::Array{S,1}
     variables::OrderedDict{Q,S}
     nlsolve_static_function::Function
     static_function::Function
@@ -361,7 +367,7 @@ end
 
 function copy_model_struct(mod::REModelPert)
 
-    new_model = REModelPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.variables,mod.nlsolve_static_function,
+    new_model = REModelPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.derivs_approximated_num,mod.derivs_approximated_den,mod.eqns_with_derivs,mod.variables,mod.nlsolve_static_function,
                         mod.static_function,mod.dynamic_function,mod.each_eqn_function)
 
     return new_model
@@ -370,7 +376,7 @@ end
 
 function copy_model_struct(mod::REModelPartialPert)
 
-    new_model = REModelPartialPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.variables,mod.nlsolve_static_function,
+    new_model = REModelPartialPert(mod.number_states,mod.number_jumps,mod.number_shocks,mod.number_variables,mod.number_equations,mod.eqns_approximated,mod.derivs_approximated_num,mod.derivs_approximated_den,mod.eqns_with_derivs,mod.variables,mod.nlsolve_static_function,
                                mod.static_function,mod.dynamic_function,mod.each_eqn_function,mod.unassigned_parameters)
 
     return new_model
