@@ -716,6 +716,38 @@ function _reorder_equations(equations::Array{Q,1},shocks::Array{Q,1},states::Arr
         end
     end
 
+    # When each equation containing shocks is the law of motion for one shock state and contains, at
+    # time t, only shock states, the shock states are placed first, in the order of their equations,
+    # as the projection solvers require.  The ordering above can fail to do this, for example when a
+    # shock state without persistence does not appear with its current value in its own law of motion.
+    # Other models keep the ordering above.
+
+    shock_states = Array{String}(undef,0)
+    shock_structure = true
+    for i in 1:n_eqns_with_shocks
+        led_states = Array{String}(undef,0)
+        for name in states
+            if contains_name(reordered_equations[i],name,"(+1)") == true
+                push!(led_states,name)
+            end
+        end
+        if length(led_states) == 1 && (led_states[1] in shock_states) == false
+            push!(shock_states,led_states[1])
+        else
+            shock_structure = false
+        end
+    end
+    if shock_structure == true
+        for i in 1:n_eqns_with_shocks
+            if n_jumps_info[i] + n_future_jumps_info[i] + n_lag_jumps_info[i] + n_lag_states_info[i] > 0 || issubset(states_info[i],shock_states) == false
+                shock_structure = false
+            end
+        end
+    end
+    if shock_structure == true && length(reordered_states) >= n_eqns_with_shocks && reordered_states[1:n_eqns_with_shocks] != shock_states
+        reordered_states = [shock_states;setdiff(reordered_states,shock_states)]
+    end
+
     # A state that never appears without a lead or a lag would otherwise be dropped silently
 
     for name in states

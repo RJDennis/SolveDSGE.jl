@@ -1718,10 +1718,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
 
     grid = Array{Array{T,1},1}(undef,nx)
     for i = 1:nx
@@ -1851,10 +1848,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Cheb
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
 
     grid = Array{Array{T,1},1}(undef,nx)
     for i = 1:nx
@@ -2261,10 +2255,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
 
     T = typeof(scheme.ftol)
@@ -2425,14 +2417,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
 
     T = typeof(scheme.ftol)
@@ -2774,10 +2760,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
             error("Models with correlated shocks cannot yet be solved via Smolyak methods.")
@@ -2885,10 +2868,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Smol
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
             error("Models with correlated shocks cannot yet be solved via Smolyak methods.")
@@ -3210,14 +3190,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
@@ -3351,14 +3325,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
@@ -3681,10 +3649,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
             error("Models with correlated shocks cannot yet be solved via piecewise linear methods.")
@@ -3794,10 +3759,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Piec
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
             error("Models with correlated shocks cannot yet be solved via piecewise linear methods.")
@@ -4128,14 +4090,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
@@ -4274,14 +4230,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
@@ -4607,10 +4557,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
             error("Models with correlated shocks cannot yet be solved via Hyperbolic cross methods.")
@@ -4719,10 +4666,7 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},scheme::Union{Hype
 
     T = typeof(scheme.ftol)
 
-    RHO, k = compute_shock_processes(model,initial_guess)
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
-    end
+    k = compute_shock_processes(model,initial_guess)[2]
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
             error("Models with correlated shocks cannot yet be solved via Hyperbolic cross methods.")
@@ -5048,14 +4992,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
@@ -5190,14 +5128,8 @@ function solve_nonlinear(model::Union{REModelProj,REModelAny},soln::R,scheme::Un
 
     k = soln.k[1:ns,:]
 
-    if typeof(soln) <: PerturbationSolution
-        RHO = soln.hx[1:ns,1:ns]
-    elseif typeof(soln) <: ProjectionSolution
-        RHO, k = compute_shock_processes(model,initial_guess)
-    end
-
-    if !isdiag(abs.(RHO) .> sqrt(eps()))
-        error("This solver requires the shocks to be AR(1) processes.")
+    if typeof(soln) <: ProjectionSolution
+        k = compute_shock_processes(model,initial_guess)[2]
     end
     for i = 1:ns
         if sum(isless.(abs.(k[i,:]),sqrt(eps()))) != ns - 1 # Make sure there is only one shock per equation
